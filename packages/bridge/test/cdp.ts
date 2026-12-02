@@ -14,8 +14,15 @@
 // comes up on the next tick. Playwright keeps a CfT build in the cache, which is
 // the build these tests use unless CHROME_BIN says otherwise.
 
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+
+/** sleep works the same under Bun and Node; Bun.sleep would pin this file to one. */
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * isBrandedChrome reports whether a binary is Google-branded Chrome rather than
@@ -30,8 +37,8 @@ import { join } from 'node:path';
  */
 function isBrandedChrome(bin: string): boolean {
   try {
-    const out = Bun.spawnSync([bin, '--version'], { stdout: 'pipe', stderr: 'pipe' });
-    return /Google Chrome/i.test(out.stdout?.toString() ?? '');
+    const out = execFileSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return /Google Chrome/i.test(out);
   } catch {
     return false;
   }
@@ -65,11 +72,16 @@ export function resolveChrome(): string {
 
 type Pend = { resolve: (v: any) => void; reject: (e: Error) => void };
 
+/** A protocol event, as delivered by the browser (Network.*, Runtime.*, …). */
+export type CdpEvent = { method: string; params: Record<string, unknown>; sessionId?: string };
+export type CdpEventListener = (event: CdpEvent) => void;
+
 export class CDP {
   private ws: WebSocket;
   private seq = 0;
   private pending = new Map<number, Pend>();
   private sessions = new Map<string, (msg: any) => void>();
+  private listeners = new Set<CdpEventListener>();
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -87,7 +99,20 @@ export class CDP {
         const h = this.sessions.get(msg.sessionId);
         if (h) h(msg);
       }
+      for (const fn of this.listeners) {
+        try {
+          fn({ method: String(msg.method), params: (msg.params ?? {}) as Record<string, unknown>, sessionId: msg.sessionId });
+        } catch {
+          /* a listener must not break the socket */
+        }
+      }
     };
+  }
+
+  /** Subscribe to every protocol event, including ones for attached sessions. */
+  onEvent(fn: CdpEventListener): () => void {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
   }
 
   static connect(url: string): Promise<CDP> {
@@ -137,7 +162,7 @@ export class CDP {
 
 /** The extension id Chrome derives from the unpacked directory's absolute path. */
 export function extensionIdFromPath(path: string): string {
-  const hash = new Bun.CryptoHasher('sha256').update(path).digest();
+  const hash = createHash('sha256').update(path).digest();
   let id = '';
   for (let i = 0; i < 16; i++) {
     const byte = hash[i] ?? 0;
@@ -155,7 +180,7 @@ export async function waitFor(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await fn()) return;
-    await Bun.sleep(300);
+    await sleep(300);
   }
   throw new Error(`timeout waiting for ${what}`);
 }

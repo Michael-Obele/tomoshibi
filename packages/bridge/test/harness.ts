@@ -1,10 +1,16 @@
 // Shared E2E harness: a fixture site, a real tomoshibi API on scratch ports,
 // and a recipe pack built on the fly. Every temp path lives under a run dir so
 // a failed run leaves evidence instead of mystery.
+//
+// Bun-only by nature (`Bun.serve` hosts the fixture site, `Bun.spawn` drives the
+// API and the CLI). Anything reusable from Node lives in cdp.ts, which avoids
+// runtime-specific globals on purpose.
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, type Subprocess } from 'bun';
+import { sleep } from './cdp';
 
 export const API_PORT = 7439;
 export const SITE_PORT = 7445;
@@ -149,7 +155,7 @@ export async function waitHttp(url: string, timeoutMs = 10000) {
     } catch (e) {
       lastErr = e;
     }
-    await Bun.sleep(200);
+    await sleep(200);
   }
   throw new Error(`waitHttp ${url}: ${lastErr}`);
 }
@@ -206,7 +212,7 @@ export function ensureExtensionBuild(target: 'chrome-mv3' | 'firefox-mv3' = 'chr
 // -------------------------------------------------------------- recipe pack
 
 function sha256(text: string): string {
-  return new Bun.CryptoHasher('sha256').update(text).digest('hex');
+  return createHash('sha256').update(text).digest('hex');
 }
 
 export function writePack() {

@@ -16,7 +16,9 @@
     "test": "bun run check && bun test/e2e-protocol.ts && bun test/e2e-extension.ts",
     "test:unit": "bun test test/unit",
     "test:e2e": "bun test/e2e-protocol.ts && bun test/e2e-extension.ts",
-    "test:research": "bun test/live-research.ts"
+    "test:research": "bun test/live-research.ts",
+    "debug:popup": "bun test/debug/popup.ts",
+    "debug:popup:node": "node test/debug/popup.ts"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^21.0.4",
