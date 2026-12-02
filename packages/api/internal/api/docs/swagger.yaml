@@ -97,6 +97,44 @@ definitions:
       url:
         type: string
     type: object
+  domain.MotionAnimation:
+    properties:
+      duration_ms:
+        type: integer
+      infinite:
+        type: boolean
+      play_state:
+        type: string
+      target:
+        type: string
+    type: object
+  domain.MotionPinned:
+    properties:
+      box:
+        items:
+          type: integer
+        type: array
+      path:
+        type: string
+      position:
+        type: string
+    type: object
+  domain.MotionReport:
+    properties:
+      animations:
+        items:
+          $ref: '#/definitions/domain.MotionAnimation'
+        type: array
+      pinned:
+        items:
+          $ref: '#/definitions/domain.MotionPinned'
+        type: array
+      scroll_container:
+        description: |-
+          ScrollContainer names the element that owns scrolling when the page
+          scrolls an inner div rather than the document.
+        type: string
+    type: object
   domain.NetworkCapture:
     properties:
       dropped:
@@ -108,8 +146,92 @@ definitions:
       truncated:
         type: boolean
     type: object
+  domain.PageNode:
+    properties:
+      box:
+        description: '[x, y, w, h]'
+        items:
+          type: integer
+        type: array
+      children:
+        items:
+          $ref: '#/definitions/domain.PageNode'
+        type: array
+      path:
+        type: string
+      role:
+        type: string
+      tag:
+        type: string
+      text:
+        type: string
+      text_len:
+        type: integer
+      visible:
+        type: boolean
+    type: object
+  domain.PageTreeOptions:
+    properties:
+      max_depth:
+        description: MaxDepth caps nesting. Default 12.
+        type: integer
+      max_nodes:
+        description: MaxNodes caps emitted nodes. Default 1200.
+        type: integer
+      min_text_len:
+        description: MinTextLen drops empty wrappers from the outline. Default 0.
+        type: integer
+    type: object
+  domain.Provenance:
+    properties:
+      actions_failed:
+        description: |-
+          ActionsFailed names the actions the browser refused or could not run,
+          with the reason. An advisory action that did nothing must not be
+          invisible: the page still comes back, and only this says part of the
+          recipe was skipped.
+        items:
+          type: string
+        type: array
+      actions_run:
+        type: integer
+      io:
+        description: scripting | turbo
+        type: string
+      lane:
+        description: '"borrow"'
+        type: string
+      markers:
+        items:
+          type: string
+        type: array
+      ms:
+        type: integer
+      pages:
+        type: integer
+      recipe:
+        description: id@version
+        type: string
+      settled_ms:
+        description: |-
+          SettledMS is how long the page took to go quiet before it was read. It is
+          the receipt for the settle built-in: a page read while it was still
+          animating is visible here instead of being invisible everywhere.
+        type: integer
+      transport:
+        description: '"bridge"'
+        type: string
+      untrusted:
+        type: boolean
+    type: object
   domain.ScrapeResult:
     properties:
+      collected:
+        allOf:
+        - $ref: '#/definitions/domain.ScrollHarvest'
+        description: |-
+          Collected is the scroll-and-collect log for a page that grows as you
+          scroll: what each round added and whether the bottom was reached.
       evaluations:
         description: Evaluations holds results of evaluate page actions (dynamic only).
         items:
@@ -143,12 +265,32 @@ definitions:
         additionalProperties:
           type: string
         type: object
+      motion:
+        allOf:
+        - $ref: '#/definitions/domain.MotionReport'
+        description: |-
+          Motion reports what is moving and what is pinned — the question you answer
+          before parsing a page of carousels and sticky headers.
       network:
         allOf:
         - $ref: '#/definitions/domain.NetworkCapture'
         description: |-
           Network holds XHR/fetch responses observed during a dynamic render
           (dynamic only, opt-in; omitted when capture was not requested).
+      page_tree:
+        allOf:
+        - $ref: '#/definitions/domain.PageNode'
+        description: |-
+          PageTree is the structural outline of the page, when the request asked
+          for one. `dom` comes from the scripting layer (works on Firefox); `ax` is
+          the real accessibility tree and needs the turbo layer.
+      provenance:
+        allOf:
+        - $ref: '#/definitions/domain.Provenance'
+        description: |-
+          Provenance records how this result was obtained when a layer beyond the
+          built-in engines produced it (currently: the browser bridge). Absent for
+          plain static/dynamic scrapes.
       screenshot:
         allOf:
         - $ref: '#/definitions/domain.ScreenshotData'
@@ -181,6 +323,69 @@ definitions:
       url:
         type: string
       width:
+        type: integer
+    type: object
+  domain.ScrollCollectOptions:
+    properties:
+      item_selector:
+        description: |-
+          ItemSelector is the repeated element that defines "an item" (a card, a
+          row). When set it is the precise growth signal; text length is the
+          fallback for feeds that recycle nodes.
+        type: string
+      max_rounds:
+        description: MaxRounds caps the walk. Default 8.
+        type: integer
+      pause_ms:
+        description: PauseMS is the wait after each scroll. Default 350.
+        type: integer
+      quiet_rounds:
+        description: |-
+          QuietRounds is how many consecutive rounds with no growth end the walk.
+          Default 3.
+        type: integer
+      step_px:
+        description: StepPX is the scroll distance per round. 0 means ~0.9 of a viewport.
+        type: integer
+    type: object
+  domain.ScrollHarvest:
+    properties:
+      at_bottom:
+        type: boolean
+      items:
+        type: integer
+      rounds:
+        items:
+          $ref: '#/definitions/domain.ScrollRound'
+        type: array
+      text_len:
+        type: integer
+    type: object
+  domain.ScrollRound:
+    properties:
+      grew:
+        type: boolean
+      items:
+        type: integer
+      round:
+        type: integer
+      scroll_y:
+        type: integer
+      text_len:
+        type: integer
+    type: object
+  domain.SettleOptions:
+    properties:
+      max_ms:
+        description: MaxMS caps the wait. Default 10000.
+        type: integer
+      poll_ms:
+        description: PollMS is the observation interval. Default 120.
+        type: integer
+      quiet_ms:
+        description: |-
+          QuietMS is how long the DOM must be mutation-free before a page counts as
+          settled. Default 500.
         type: integer
     type: object
   handlers.ActionReq:
@@ -234,6 +439,51 @@ definitions:
       id:
         type: string
       url:
+        type: string
+    type: object
+  handlers.BridgeDevice:
+    properties:
+      last_seen:
+        type: string
+      name:
+        type: string
+      paired_at:
+        type: string
+      token_hint:
+        description: |-
+          TokenHint is the first few hex chars of the stored hash: enough to tell
+          two rows apart, not enough to be a credential.
+        type: string
+    type: object
+  handlers.BridgeHostsRequest:
+    properties:
+      hosts:
+        items:
+          type: string
+        type: array
+    type: object
+  handlers.BridgeStatusView:
+    properties:
+      allowed_origins:
+        items:
+          type: string
+        type: array
+      enabled:
+        type: boolean
+      hint:
+        type: string
+      paired:
+        items:
+          $ref: '#/definitions/handlers.BridgeDevice'
+        type: array
+      pairing_code:
+        type: string
+      port:
+        type: string
+    type: object
+  handlers.BridgeUnpairRequest:
+    properties:
+      name:
         type: string
     type: object
   handlers.CrawlRequest:
@@ -346,6 +596,8 @@ definitions:
     type: object
   handlers.MultiScrapeItem:
     properties:
+      collected:
+        $ref: '#/definitions/domain.ScrollHarvest'
       error:
         type: string
       evaluations:
@@ -376,10 +628,21 @@ definitions:
         additionalProperties:
           type: string
         type: object
+      motion:
+        $ref: '#/definitions/domain.MotionReport'
       network:
         allOf:
         - $ref: '#/definitions/domain.NetworkCapture'
         description: Network holds XHR/fetch responses when capture_network was requested.
+      page_tree:
+        allOf:
+        - $ref: '#/definitions/domain.PageNode'
+        description: PageTree, Motion and Collected are the bridge's named built-ins.
+      provenance:
+        allOf:
+        - $ref: '#/definitions/domain.Provenance'
+        description: Provenance names how this URL was fetched, when a recipe routed
+          it.
       screenshot:
         $ref: '#/definitions/domain.ScreenshotData'
       summary:
@@ -434,6 +697,16 @@ definitions:
       mode:
         description: '"smart", "static", "dynamic"'
         type: string
+      motion:
+        type: boolean
+      page_tree:
+        description: dom | ax | both
+        type: string
+      page_tree_options:
+        $ref: '#/definitions/domain.PageTreeOptions'
+      recipe:
+        description: 'Recipe names an installed recipe: explicit wins over host matching.'
+        type: string
       redact_pii:
         type: boolean
       remove_base64_images:
@@ -445,10 +718,25 @@ definitions:
         type: boolean
       screenshot_opts:
         $ref: '#/definitions/handlers.ScreenshotOpts'
+      scroll_collect:
+        $ref: '#/definitions/domain.ScrollCollectOptions'
+      settle:
+        allOf:
+        - $ref: '#/definitions/domain.SettleOptions'
+        description: |-
+          Named built-ins on the bridge lane (D33). A closed vocabulary: no
+          caller-supplied JS ever runs in a signed-in tab.
       summary:
         type: boolean
       summary_sentences:
         type: integer
+      transport:
+        description: |-
+          Transport picks whose network and session answer: "" / "anonymous"
+          (default), "bridge" (your signed-in browser), or "auto" (escalate into the
+          browser only when the anonymous answer is a block or a shell, and only for
+          an allowed origin). A recipe is not required for "bridge": see D30.
+        type: string
       url:
         type: string
       urls:
@@ -478,6 +766,13 @@ definitions:
   handlers.SearchRequest:
     properties:
       category:
+        type: string
+      engine:
+        description: |-
+          Engine picks a backend explicitly. `browser:ddg`, `browser:google` and
+          `browser:bing` read that engine's results page in your own signed-in
+          browser, which is the way the engines that block a datacenter address still
+          answer. Anything else uses the configured chain.
         type: string
       excludeDomains:
         items:
@@ -640,6 +935,96 @@ paths:
       summary: Scrape multiple URLs asynchronously
       tags:
       - batch
+  /bridge:
+    get:
+      description: Reports whether the bridge is enabled, its port, the paired browsers,
+        and the recipe-free origin allowlist. Pass ?code=1 to include the current
+        6-digit pairing code.
+      parameters:
+      - description: 1 includes the pairing code
+        in: query
+        name: code
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.BridgeStatusView'
+      summary: Browser bridge status
+      tags:
+      - bridge
+  /bridge/allow:
+    post:
+      consumes:
+      - application/json
+      description: Adds host patterns (example.com or *.example.com) to the recipe-free
+        bridge allowlist.
+      parameters:
+      - description: Hosts to allow
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.BridgeHostsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Allow origins on the browser bridge
+      tags:
+      - bridge
+  /bridge/deny:
+    post:
+      consumes:
+      - application/json
+      description: Removes host patterns from the recipe-free bridge allowlist.
+      parameters:
+      - description: Hosts to deny
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.BridgeHostsRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Remove origins from the browser bridge allowlist
+      tags:
+      - bridge
+  /bridge/unpair:
+    post:
+      consumes:
+      - application/json
+      description: Removes one named browser, or every browser when name is empty
+        or "all".
+      parameters:
+      - description: Device to revoke
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/handlers.BridgeUnpairRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+      summary: Revoke paired browsers
+      tags:
+      - bridge
   /crawl:
     post:
       consumes:
@@ -913,6 +1298,11 @@ paths:
         in: query
         name: capture_network
         type: boolean
+      - description: Serve this URL through an installed recipe by id; the host's
+          recipe is used automatically when this is empty
+        in: query
+        name: recipe
+        type: string
       - description: JSON request body (alternative to query params). Provide either
           `url` or `urls` (max 10, exclusive).
         in: body
@@ -1002,6 +1392,11 @@ paths:
         in: query
         name: capture_network
         type: boolean
+      - description: Serve this URL through an installed recipe by id; the host's
+          recipe is used automatically when this is empty
+        in: query
+        name: recipe
+        type: string
       - description: JSON request body (alternative to query params). Provide either
           `url` or `urls` (max 10, exclusive).
         in: body

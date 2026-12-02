@@ -92,6 +92,138 @@
                 }
             }
         },
+        "/bridge": {
+            "get": {
+                "description": "Reports whether the bridge is enabled, its port, the paired browsers, and the recipe-free origin allowlist. Pass ?code=1 to include the current 6-digit pairing code.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "bridge"
+                ],
+                "summary": "Browser bridge status",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "1 includes the pairing code",
+                        "name": "code",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.BridgeStatusView"
+                        }
+                    }
+                }
+            }
+        },
+        "/bridge/allow": {
+            "post": {
+                "description": "Adds host patterns (example.com or *.example.com) to the recipe-free bridge allowlist.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "bridge"
+                ],
+                "summary": "Allow origins on the browser bridge",
+                "parameters": [
+                    {
+                        "description": "Hosts to allow",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.BridgeHostsRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/bridge/deny": {
+            "post": {
+                "description": "Removes host patterns from the recipe-free bridge allowlist.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "bridge"
+                ],
+                "summary": "Remove origins from the browser bridge allowlist",
+                "parameters": [
+                    {
+                        "description": "Hosts to deny",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/handlers.BridgeHostsRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/bridge/unpair": {
+            "post": {
+                "description": "Removes one named browser, or every browser when name is empty or \"all\".",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "bridge"
+                ],
+                "summary": "Revoke paired browsers",
+                "parameters": [
+                    {
+                        "description": "Device to revoke",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.BridgeUnpairRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
         "/crawl": {
             "post": {
                 "description": "Submits a URL to be crawled asynchronously. The crawler performs BFS link-following up to maxDepth, scraping up to limit pages on the same domain. Requires Redis.",
@@ -469,6 +601,12 @@
                         "in": "query"
                     },
                     {
+                        "type": "string",
+                        "description": "Serve this URL through an installed recipe by id; the host's recipe is used automatically when this is empty",
+                        "name": "recipe",
+                        "in": "query"
+                    },
+                    {
                         "description": "JSON request body (alternative to query params). Provide either `url` or `urls` (max 10, exclusive).",
                         "name": "body",
                         "in": "body",
@@ -577,6 +715,12 @@
                         "type": "boolean",
                         "description": "Capture XHR/fetch responses during a dynamic render",
                         "name": "capture_network",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Serve this URL through an installed recipe by id; the host's recipe is used automatically when this is empty",
+                        "name": "recipe",
                         "in": "query"
                     },
                     {
@@ -944,6 +1088,61 @@
                 }
             }
         },
+        "domain.MotionAnimation": {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "integer"
+                },
+                "infinite": {
+                    "type": "boolean"
+                },
+                "play_state": {
+                    "type": "string"
+                },
+                "target": {
+                    "type": "string"
+                }
+            }
+        },
+        "domain.MotionPinned": {
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "path": {
+                    "type": "string"
+                },
+                "position": {
+                    "type": "string"
+                }
+            }
+        },
+        "domain.MotionReport": {
+            "type": "object",
+            "properties": {
+                "animations": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/domain.MotionAnimation"
+                    }
+                },
+                "pinned": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/domain.MotionPinned"
+                    }
+                },
+                "scroll_container": {
+                    "description": "ScrollContainer names the element that owns scrolling when the page\nscrolls an inner div rather than the document.",
+                    "type": "string"
+                }
+            }
+        },
         "domain.NetworkCapture": {
             "type": "object",
             "properties": {
@@ -961,9 +1160,120 @@
                 }
             }
         },
+        "domain.PageNode": {
+            "type": "object",
+            "properties": {
+                "box": {
+                    "description": "[x, y, w, h]",
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "children": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/domain.PageNode"
+                    }
+                },
+                "path": {
+                    "type": "string"
+                },
+                "role": {
+                    "type": "string"
+                },
+                "tag": {
+                    "type": "string"
+                },
+                "text": {
+                    "type": "string"
+                },
+                "text_len": {
+                    "type": "integer"
+                },
+                "visible": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "domain.PageTreeOptions": {
+            "type": "object",
+            "properties": {
+                "max_depth": {
+                    "description": "MaxDepth caps nesting. Default 12.",
+                    "type": "integer"
+                },
+                "max_nodes": {
+                    "description": "MaxNodes caps emitted nodes. Default 1200.",
+                    "type": "integer"
+                },
+                "min_text_len": {
+                    "description": "MinTextLen drops empty wrappers from the outline. Default 0.",
+                    "type": "integer"
+                }
+            }
+        },
+        "domain.Provenance": {
+            "type": "object",
+            "properties": {
+                "actions_failed": {
+                    "description": "ActionsFailed names the actions the browser refused or could not run,\nwith the reason. An advisory action that did nothing must not be\ninvisible: the page still comes back, and only this says part of the\nrecipe was skipped.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "actions_run": {
+                    "type": "integer"
+                },
+                "io": {
+                    "description": "scripting | turbo",
+                    "type": "string"
+                },
+                "lane": {
+                    "description": "\"borrow\"",
+                    "type": "string"
+                },
+                "markers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "ms": {
+                    "type": "integer"
+                },
+                "pages": {
+                    "type": "integer"
+                },
+                "recipe": {
+                    "description": "id@version",
+                    "type": "string"
+                },
+                "settled_ms": {
+                    "description": "SettledMS is how long the page took to go quiet before it was read. It is\nthe receipt for the settle built-in: a page read while it was still\nanimating is visible here instead of being invisible everywhere.",
+                    "type": "integer"
+                },
+                "transport": {
+                    "description": "\"bridge\"",
+                    "type": "string"
+                },
+                "untrusted": {
+                    "type": "boolean"
+                }
+            }
+        },
         "domain.ScrapeResult": {
             "type": "object",
             "properties": {
+                "collected": {
+                    "description": "Collected is the scroll-and-collect log for a page that grows as you\nscroll: what each round added and whether the bottom was reached.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.ScrollHarvest"
+                        }
+                    ]
+                },
                 "evaluations": {
                     "description": "Evaluations holds results of evaluate page actions (dynamic only).",
                     "type": "array",
@@ -1009,11 +1319,35 @@
                         "type": "string"
                     }
                 },
+                "motion": {
+                    "description": "Motion reports what is moving and what is pinned — the question you answer\nbefore parsing a page of carousels and sticky headers.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.MotionReport"
+                        }
+                    ]
+                },
                 "network": {
                     "description": "Network holds XHR/fetch responses observed during a dynamic render\n(dynamic only, opt-in; omitted when capture was not requested).",
                     "allOf": [
                         {
                             "$ref": "#/definitions/domain.NetworkCapture"
+                        }
+                    ]
+                },
+                "page_tree": {
+                    "description": "PageTree is the structural outline of the page, when the request asked\nfor one. `dom` comes from the scripting layer (works on Firefox); `ax` is\nthe real accessibility tree and needs the turbo layer.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.PageNode"
+                        }
+                    ]
+                },
+                "provenance": {
+                    "description": "Provenance records how this result was obtained when a layer beyond the\nbuilt-in engines produced it (currently: the browser bridge). Absent for\nplain static/dynamic scrapes.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.Provenance"
                         }
                     ]
                 },
@@ -1063,6 +1397,88 @@
                     "type": "string"
                 },
                 "width": {
+                    "type": "integer"
+                }
+            }
+        },
+        "domain.ScrollCollectOptions": {
+            "type": "object",
+            "properties": {
+                "item_selector": {
+                    "description": "ItemSelector is the repeated element that defines \"an item\" (a card, a\nrow). When set it is the precise growth signal; text length is the\nfallback for feeds that recycle nodes.",
+                    "type": "string"
+                },
+                "max_rounds": {
+                    "description": "MaxRounds caps the walk. Default 8.",
+                    "type": "integer"
+                },
+                "pause_ms": {
+                    "description": "PauseMS is the wait after each scroll. Default 350.",
+                    "type": "integer"
+                },
+                "quiet_rounds": {
+                    "description": "QuietRounds is how many consecutive rounds with no growth end the walk.\nDefault 3.",
+                    "type": "integer"
+                },
+                "step_px": {
+                    "description": "StepPX is the scroll distance per round. 0 means ~0.9 of a viewport.",
+                    "type": "integer"
+                }
+            }
+        },
+        "domain.ScrollHarvest": {
+            "type": "object",
+            "properties": {
+                "at_bottom": {
+                    "type": "boolean"
+                },
+                "items": {
+                    "type": "integer"
+                },
+                "rounds": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/domain.ScrollRound"
+                    }
+                },
+                "text_len": {
+                    "type": "integer"
+                }
+            }
+        },
+        "domain.ScrollRound": {
+            "type": "object",
+            "properties": {
+                "grew": {
+                    "type": "boolean"
+                },
+                "items": {
+                    "type": "integer"
+                },
+                "round": {
+                    "type": "integer"
+                },
+                "scroll_y": {
+                    "type": "integer"
+                },
+                "text_len": {
+                    "type": "integer"
+                }
+            }
+        },
+        "domain.SettleOptions": {
+            "type": "object",
+            "properties": {
+                "max_ms": {
+                    "description": "MaxMS caps the wait. Default 10000.",
+                    "type": "integer"
+                },
+                "poll_ms": {
+                    "description": "PollMS is the observation interval. Default 120.",
+                    "type": "integer"
+                },
+                "quiet_ms": {
+                    "description": "QuietMS is how long the DOM must be mutation-free before a page counts as\nsettled. Default 500.",
                     "type": "integer"
                 }
             }
@@ -1144,6 +1560,72 @@
                     "type": "string"
                 },
                 "url": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.BridgeDevice": {
+            "type": "object",
+            "properties": {
+                "last_seen": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "paired_at": {
+                    "type": "string"
+                },
+                "token_hint": {
+                    "description": "TokenHint is the first few hex chars of the stored hash: enough to tell\ntwo rows apart, not enough to be a credential.",
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.BridgeHostsRequest": {
+            "type": "object",
+            "properties": {
+                "hosts": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "handlers.BridgeStatusView": {
+            "type": "object",
+            "properties": {
+                "allowed_origins": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "hint": {
+                    "type": "string"
+                },
+                "paired": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/handlers.BridgeDevice"
+                    }
+                },
+                "pairing_code": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.BridgeUnpairRequest": {
+            "type": "object",
+            "properties": {
+                "name": {
                     "type": "string"
                 }
             }
@@ -1315,6 +1797,9 @@
         "handlers.MultiScrapeItem": {
             "type": "object",
             "properties": {
+                "collected": {
+                    "$ref": "#/definitions/domain.ScrollHarvest"
+                },
                 "error": {
                     "type": "string"
                 },
@@ -1361,11 +1846,30 @@
                         "type": "string"
                     }
                 },
+                "motion": {
+                    "$ref": "#/definitions/domain.MotionReport"
+                },
                 "network": {
                     "description": "Network holds XHR/fetch responses when capture_network was requested.",
                     "allOf": [
                         {
                             "$ref": "#/definitions/domain.NetworkCapture"
+                        }
+                    ]
+                },
+                "page_tree": {
+                    "description": "PageTree, Motion and Collected are the bridge's named built-ins.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.PageNode"
+                        }
+                    ]
+                },
+                "provenance": {
+                    "description": "Provenance names how this URL was fetched, when a recipe routed it.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.Provenance"
                         }
                     ]
                 },
@@ -1446,6 +1950,20 @@
                     "description": "\"smart\", \"static\", \"dynamic\"",
                     "type": "string"
                 },
+                "motion": {
+                    "type": "boolean"
+                },
+                "page_tree": {
+                    "description": "dom | ax | both",
+                    "type": "string"
+                },
+                "page_tree_options": {
+                    "$ref": "#/definitions/domain.PageTreeOptions"
+                },
+                "recipe": {
+                    "description": "Recipe names an installed recipe: explicit wins over host matching.",
+                    "type": "string"
+                },
                 "redact_pii": {
                     "type": "boolean"
                 },
@@ -1462,11 +1980,26 @@
                 "screenshot_opts": {
                     "$ref": "#/definitions/handlers.ScreenshotOpts"
                 },
+                "scroll_collect": {
+                    "$ref": "#/definitions/domain.ScrollCollectOptions"
+                },
+                "settle": {
+                    "description": "Named built-ins on the bridge lane (D33). A closed vocabulary: no\ncaller-supplied JS ever runs in a signed-in tab.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/domain.SettleOptions"
+                        }
+                    ]
+                },
                 "summary": {
                     "type": "boolean"
                 },
                 "summary_sentences": {
                     "type": "integer"
+                },
+                "transport": {
+                    "description": "Transport picks whose network and session answer: \"\" / \"anonymous\"\n(default), \"bridge\" (your signed-in browser), or \"auto\" (escalate into the\nbrowser only when the anonymous answer is a block or a shell, and only for\nan allowed origin). A recipe is not required for \"bridge\": see D30.",
+                    "type": "string"
                 },
                 "url": {
                     "type": "string"
@@ -1513,6 +2046,10 @@
             ],
             "properties": {
                 "category": {
+                    "type": "string"
+                },
+                "engine": {
+                    "description": "Engine picks a backend explicitly. `browser:ddg`, `browser:google` and\n`browser:bing` read that engine's results page in your own signed-in\nbrowser, which is the way the engines that block a datacenter address still\nanswer. Anything else uses the configured chain.",
                     "type": "string"
                 },
                 "excludeDomains": {

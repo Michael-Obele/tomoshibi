@@ -122,6 +122,11 @@ export default defineBackground(() => {
   async function connect() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     const { port } = await getSettings();
+    // Re-check after the await: two callers (alarm, close handler, popup) both
+    // pass the guard above and would open two sockets. The server keeps one and
+    // closes the other without a close frame, so the loser reconnects and
+    // replaces the winner every 2s, forever.
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
     let socket: WebSocket;
     try {
       socket = new WebSocket(`ws://127.0.0.1:${port}${BRIDGE_PATH}`);
