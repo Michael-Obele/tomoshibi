@@ -50,6 +50,13 @@ services:
       # `up --build` silently unpairs the browser. Set explicitly because the
       # default (~/.config/tomoshi) is inside the container's home.
       - BRIDGE_STATE_DIR=/app/bridge-state
+      # /bridge trusts a loopback peer, and a published port does not preserve
+      # one: Docker rewrites the source to this network's gateway (172.18.0.1
+      # here), so the extension would look remote and get a 403. The keyword
+      # asks the API for its own default route, which keeps the boundary at
+      # "programs on this machine" without hardcoding an address.
+      # `${VAR-default}` (no colon) so an explicitly empty value disables it.
+      - BRIDGE_TRUSTED_PEERS=${BRIDGE_TRUSTED_PEERS-host-gateway}
       # SEARCH_NATIVE_ENABLED defaults to true in code; set it in
       # packages/api/.env to A/B the native layer without editing this file.
       #
@@ -65,7 +72,6 @@ services:
     volumes:
       # Local-only search telemetry (JSONL) survives container recreation.
       - ./data:/app/data
-      # Bridge pairing + allowlist survive `docker compose up --build`.
       # A named volume, not ./data: bridge.json holds token hashes, and ./data
       # is a repo path that would show the file up in git.
       - bridge_state:/app/bridge-state

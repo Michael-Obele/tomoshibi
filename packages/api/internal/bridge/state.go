@@ -39,6 +39,8 @@ type State struct {
 	logger    *slog.Logger
 	code      string
 	codeAt    time.Time
+	codeTTL   time.Duration
+	ttlSet    bool // an option named it, so the persisted value must not win
 	port      string
 	serverKey string
 	devices   []Device
@@ -69,6 +71,7 @@ type stateFile struct {
 	Port      string   `json:"port,omitempty"`
 	Code      string   `json:"code,omitempty"`
 	CodeAt    string   `json:"code_at,omitempty"`
+	CodeTTL   string   `json:"code_ttl,omitempty"`
 	ServerKey string   `json:"server_key,omitempty"`
 	Devices   []Device `json:"devices,omitempty"`
 	// AllowedOrigins holds host patterns (`example.com`, `*.example.com`) the
@@ -77,16 +80,20 @@ type stateFile struct {
 	AllowedOrigins []string `json:"allowed_origins,omitempty"`
 }
 
-// CodeTTL is how long a pairing code stays valid; the server rotates the code
-// on this interval and after every successful pair.
-const CodeTTL = 10 * time.Minute
+// DefaultCodeTTL is how long a pairing code stays valid. Deliberately long: the
+// code is entered once per browser, and the socket already refuses every peer
+// that is not local, so a code that survives a reboot means a browser can be
+// paired days later instead of inside a 10-minute window. A wrong guess still
+// rotates the code after MaxPairFails, so length never turns into a sweep.
+// Override with BRIDGE_CODE_TTL.
+const DefaultCodeTTL = 30 * 24 * time.Hour
 
 // MaxPairFails is how many wrong codes are tolerated inside one code's
 // lifetime. After that the code is invalidated and the user has to ask for a
 // fresh one, which caps a brute-force sweep at a handful of guesses per code.
 const MaxPairFails = 10
 
-func NewState(dir string, logger *slog.Logger) (*State, error) {
+func NewState(dir string, logger *slog.Logger, opts ...StateOption) (*State, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -96,7 +103,12 @@ func NewState(dir string, logger *slog.Logger) (*State, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("bridge: state dir: %w", err)
 	}
-	s := &State{dir: dir, path: filepath.Join(dir, "bridge.json"), logger: logger}
+	s := &State{dir: dir, path: filepath.Join(dir, "bridge.json"), logger: logger, codeTTL: DefaultCodeTTL}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	existed := false
 	if raw, err := os.ReadFile(s.path); err == nil {
 		existed = true
@@ -109,6 +121,13 @@ func NewState(dir string, logger *slog.Logger) (*State, error) {
 			s.allowed = f.AllowedOrigins
 			if t, err := time.Parse(time.RFC3339, f.CodeAt); err == nil {
 				s.codeAt = t
+			}
+			// The TTL that issued this file is the one the CLI reports; an option
+			// from the environment still wins.
+			if !s.ttlSet {
+				if d, err := time.ParseDuration(f.CodeTTL); err == nil && d > 0 {
+					s.codeTTL = d
+				}
 			}
 		}
 		if st, err := os.Stat(s.path); err == nil {
@@ -125,10 +144,17 @@ func NewState(dir string, logger *slog.Logger) (*State, error) {
 		// without being a key to every account the user has.
 		s.allowed = DefaultAllowedOrigins()
 	}
-	if s.code == "" || time.Since(s.codeAt) > CodeTTL {
+	if s.code == "" || time.Since(s.codeAt) > s.codeTTL {
 		s.rotateLocked()
 		// Persist immediately: the CLI and the extension popup read this file,
 		// and a code that only exists in memory is a code nobody can enter.
+		if err := s.saveLocked(); err != nil {
+			return nil, fmt.Errorf("bridge: write state: %w", err)
+		}
+	}
+	// Record the effective lifetime when the environment named one, so the CLI
+	// reports the truth on a boot that rotated nothing.
+	if s.ttlSet {
 		if err := s.saveLocked(); err != nil {
 			return nil, fmt.Errorf("bridge: write state: %w", err)
 		}
@@ -153,11 +179,12 @@ func DefaultStateDir() string {
 // rotates anything, so reading it can never invalidate a code the running
 // server is showing.
 type Info struct {
-	Port      string    `json:"port,omitempty"`
-	Code      string    `json:"code,omitempty"`
-	CodeAt    time.Time `json:"code_at,omitempty"`
-	Devices   []Device  `json:"devices,omitempty"`
-	StatePath string    `json:"state_path,omitempty"`
+	Port      string        `json:"port,omitempty"`
+	Code      string        `json:"code,omitempty"`
+	CodeAt    time.Time     `json:"code_at,omitempty"`
+	CodeTTL   time.Duration `json:"code_ttl,omitempty"`
+	Devices   []Device      `json:"devices,omitempty"`
+	StatePath string        `json:"state_path,omitempty"`
 	// AllowedOrigins is the recipe-free allowlist, so `tomoshibi bridge status`
 	// answers "what may the bridge drive without a pack".
 	AllowedOrigins []string `json:"allowed_origins,omitempty"`
@@ -174,22 +201,48 @@ func ReadInfo(dir string) (Info, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return Info{}, fmt.Errorf("bridge: state file unreadable: %w", err)
 	}
-	info := Info{Port: f.Port, Code: f.Code, Devices: f.Devices, StatePath: path, AllowedOrigins: f.AllowedOrigins}
+	info := Info{Port: f.Port, Code: f.Code, Devices: f.Devices, StatePath: path, AllowedOrigins: f.AllowedOrigins,
+		CodeTTL: DefaultCodeTTL}
+	if d, err := time.ParseDuration(f.CodeTTL); err == nil && d > 0 {
+		info.CodeTTL = d
+	}
 	if t, err := time.Parse(time.RFC3339, f.CodeAt); err == nil {
 		info.CodeAt = t
 	}
 	return info, nil
 }
 
+// StateOption configures a State at construction time.
+type StateOption func(*State)
+
+// WithCodeTTL sets how long a pairing code stays valid. Non-positive values are
+// ignored: a typo in the environment must not expire every code at once.
+func WithCodeTTL(d time.Duration) StateOption {
+	return func(s *State) {
+		if d > 0 {
+			s.codeTTL = d
+			s.ttlSet = true
+		}
+	}
+}
+
 // Code returns the current pairing code, rotating it first when stale.
 func (s *State) Code() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if time.Since(s.codeAt) > CodeTTL {
+	if time.Since(s.codeAt) > s.codeTTL {
 		s.rotateLocked()
 		s.saveLocked()
 	}
 	return s.code
+}
+
+// CodeTTL reports how long this state's pairing codes last, for log lines and
+// the CLI's "expires in" hint.
+func (s *State) CodeTTL() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.codeTTL
 }
 
 // Publish records the port the API is listening on so the CLI can report it.
@@ -226,7 +279,7 @@ func (s *State) Pair(code, name string) (string, string, error) {
 	if s.pairFails >= MaxPairFails {
 		return "", "", errors.New("too many wrong codes; run `tomoshibi bridge code` for a new one")
 	}
-	if time.Since(s.codeAt) > CodeTTL || s.code == "" {
+	if time.Since(s.codeAt) > s.codeTTL || s.code == "" {
 		return "", "", errors.New("pairing code expired; read the current code from the server log or `tomoshibi bridge code`")
 	}
 	if subtle.ConstantTimeCompare([]byte(code), []byte(s.code)) != 1 {
@@ -561,6 +614,7 @@ func (s *State) rotateLocked() {
 func (s *State) saveLocked() error {
 	f := stateFile{
 		Port: s.port, Code: s.code, CodeAt: s.codeAt.Format(time.RFC3339),
+		CodeTTL:   s.codeTTL.String(),
 		ServerKey: s.serverKey, Devices: s.devices, AllowedOrigins: s.allowed,
 	}
 	raw, err := json.MarshalIndent(f, "", "  ")

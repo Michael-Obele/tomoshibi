@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -58,6 +59,40 @@ func bridgeStateDir() string {
 		return ""
 	}
 	return filepath.Join(home, ".config", "tomoshi")
+}
+
+// bridgeCodeTTL is how long a pairing code stays valid (BRIDGE_CODE_TTL, a Go
+// duration). Zero means "use the bridge default", not "expire now".
+func bridgeCodeTTL() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("BRIDGE_CODE_TTL"))
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		logger.Log.Warn("Ignoring BRIDGE_CODE_TTL: want a positive duration like 24h or 720h", "value", raw)
+		return 0
+	}
+	return d
+}
+
+// bridgeTrustedPeers lists extra peers allowed to open the bridge socket. Empty
+// means loopback only, which is the right answer when the API runs on the host.
+// A containerised API needs one entry because Docker rewrites a published port's
+// source address to the bridge gateway; docker-compose.yml names that gateway as
+// host.docker.internal.
+func bridgeTrustedPeers() []string {
+	raw := os.Getenv("BRIDGE_TRUSTED_PEERS")
+	if raw == "" {
+		return nil
+	}
+	var peers []string
+	for _, part := range strings.Split(raw, ",") {
+		if peer := strings.TrimSpace(part); peer != "" {
+			peers = append(peers, peer)
+		}
+	}
+	return peers
 }
 
 // rootHandler puts /bridge in front of gin instead of inside it. A WebSocket
@@ -184,11 +219,16 @@ func run() error {
 	var bridgeServer *bridge.Server
 	var bridgeTransport *scraper.BridgeTransport
 	if bridgeDir := bridgeStateDir(); bridgeDir != "" {
-		if st, err := bridge.NewState(bridgeDir, logger.Log); err != nil {
+		if st, err := bridge.NewState(bridgeDir, logger.Log, bridge.WithCodeTTL(bridgeCodeTTL())); err != nil {
 			logger.Log.Warn("Bridge disabled: state init failed", "error", err)
 		} else {
-			bridgeServer = bridge.NewServer(st, logger.Log)
+			bridgeArgs := []bridge.Option{bridge.WithTrustedPeers(bridgeTrustedPeers()...)}
+			bridgeServer = bridge.NewServer(st, logger.Log, bridgeArgs...)
 			bridgeServer.Start(ctx)
+			if extra := bridgeServer.TrustedPeers(); len(extra) > 0 {
+				logger.Log.Warn("Bridge accepts non-loopback peers", "peers", extra,
+					"note", "only set BRIDGE_TRUSTED_PEERS when a proxy or container hides the real peer")
+			}
 			if err := st.Publish(cfg.Server.Port); err != nil {
 				logger.Log.Warn("Bridge: could not record the port", "error", err)
 			}

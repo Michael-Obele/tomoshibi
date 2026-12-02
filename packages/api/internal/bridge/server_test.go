@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -404,25 +405,72 @@ func TestProxyHeaderRefused(t *testing.T) {
 	}
 }
 
-func TestRemoteIsLoopback(t *testing.T) {
+func TestPeerIsTrusted(t *testing.T) {
+	policy := NewPeerPolicy([]string{"172.18.0.1", "10.9.0.0/16", "localhost"}, nil)
 	cases := []struct {
+		name   string
 		remote string
 		xff    string
+		policy *PeerPolicy
 		want   bool
 	}{
-		{"127.0.0.1:5000", "", true},
-		{"[::1]:5000", "", true},
-		{"10.0.0.5:5000", "", false},
-		{"127.0.0.1:5000", "203.0.113.9", false},
+		{"ipv4 loopback", "127.0.0.1:5000", "", nil, true},
+		{"ipv6 loopback", "[::1]:5000", "", nil, true},
+		{"mapped loopback", "[::ffff:127.0.0.1]:5000", "", nil, true},
+		// The Docker case: a published port rewrites the peer to the gateway.
+		{"gateway refused without policy", "172.18.0.1:5000", "", NewPeerPolicy(nil, nil), false},
+		{"gateway refused with nil policy", "172.18.0.1:5000", "", nil, false},
+		{"gateway allowed by exact ip", "172.18.0.1:5000", "", policy, true},
+		{"sibling container allowed by cidr", "10.9.1.7:5000", "", policy, true},
+		{"hostname entry resolves to loopback v4", "127.0.0.1:5000", "", policy, true},
+		{"unconfigured lan peer", "192.168.1.20:5000", "", policy, false},
+		{"forwarded header beats the policy", "172.18.0.1:5000", "203.0.113.9", policy, false},
+		{"unparseable peer", "not-an-ip", "", policy, false},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest("GET", "/bridge", nil)
-		r.RemoteAddr = c.remote
-		if c.xff != "" {
-			r.Header.Set("X-Forwarded-For", c.xff)
-		}
-		if got := remoteIsLoopback(r); got != c.want {
-			t.Errorf("remoteIsLoopback(%s, xff=%s) = %v, want %v", c.remote, c.xff, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/bridge", nil)
+			r.RemoteAddr = c.remote
+			if c.xff != "" {
+				r.Header.Set("X-Forwarded-For", c.xff)
+			}
+			peer, ok := peerAddr(r)
+			if got := ok && peerIsTrusted(r, peer, c.policy); got != c.want {
+				t.Errorf("peerIsTrusted(%s, xff=%s) = %v, want %v", c.remote, c.xff, got, c.want)
+			}
+		})
+	}
+}
+
+func TestPeerPolicyRejectsJunk(t *testing.T) {
+	// A bad entry must not fail startup and must not open the socket.
+	policy := NewPeerPolicy([]string{"", "  ", "definitely-not-a-host.invalid"}, nil)
+	if got := policy.Allows(netip.MustParseAddr("172.18.0.1")); got {
+		t.Fatal("junk entries must not authorize a peer")
+	}
+	if len(policy.Entries()) != 0 {
+		t.Fatalf("want no usable entries, got %v", policy.Entries())
+	}
+}
+
+func TestParseDefaultGateway(t *testing.T) {
+	// Real /proc/net/route header and rows, captured from the compose container:
+	// eth0's default route is 010012AC, i.e. 172.18.0.1.
+	const route = `Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
+eth0	00000000	010012AC	0003	0	0	0	00000000	0	0	0
+eth0	000012AC	00000000	0001	0	0	0	0000FFFF	0	0	0
+`
+	addr, ok := parseDefaultGateway(strings.NewReader(route))
+	if !ok {
+		t.Fatal("default route should have been found")
+	}
+	if want := netip.MustParseAddr("172.18.0.1"); addr != want {
+		t.Fatalf("got %s, want %s", addr, want)
+	}
+
+	// Only a link-scope route: no gateway to trust.
+	_, ok = parseDefaultGateway(strings.NewReader("Iface\tDestination\tGateway\tFlags\nlo\t00000000\t00000000\t0001\n"))
+	if ok {
+		t.Fatal("a gateway-less route must not yield an address")
 	}
 }

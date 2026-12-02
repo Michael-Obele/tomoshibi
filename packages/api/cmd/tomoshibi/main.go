@@ -105,8 +105,11 @@ func bridgeCmd(args []string) error {
 		age := time.Since(info.CodeAt).Round(time.Second)
 		fmt.Printf("pairing code: %s\n", info.Code)
 		if !info.CodeAt.IsZero() {
-			fmt.Printf("issued:       %s (%s ago; rotates every %s)\n",
-				info.CodeAt.Local().Format(time.RFC3339), age, bridge.CodeTTL)
+			fmt.Printf("issued:       %s (%s ago)\n",
+				info.CodeAt.Local().Format(time.RFC3339), humanDur(age))
+			if left := info.CodeTTL - age; left > 0 {
+				fmt.Printf("valid for:    %s left\n", humanDur(left))
+			}
 		}
 		if info.Port != "" {
 			fmt.Printf("port:         %s\n", info.Port)
@@ -387,4 +390,18 @@ func accessCmd(args []string) error {
 		fmt.Println(strings.Join(parts, "  "))
 	}
 	return nil
+}
+
+// humanDur prints a duration the way a person would say it: "29 days", "3
+// hours", "12m30s". The pairing code's lifetime is measured in days now, and
+// "720h0m0s left" is not an answer anyone wants to read.
+func humanDur(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%d days", int(d.Hours()/24))
+	case d >= 2*time.Hour:
+		return fmt.Sprintf("%d hours", int(d.Hours()))
+	default:
+		return d.Round(time.Minute).String()
+	}
 }

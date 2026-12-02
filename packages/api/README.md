@@ -220,6 +220,16 @@ curl -X POST localhost:7431/v1/bridge/unpair -d '{"name":"all"}'
 a named `bridge_state` volume. Without that the pairing lives inside the
 container and disappears on the next `up --build`.
 
+The socket also needs to recognise the extension as local, and a published port
+does not preserve that: Docker rewrites the source address to the network's
+gateway (`172.18.0.1`, not `127.0.0.1`), so the guard refuses the extension with
+`403 bridge: local clients only`. The compose file therefore sets
+`BRIDGE_TRUSTED_PEERS=host-gateway`, which resolves to the API's own default
+route at startup — the same address Docker rewrites the peer to, on any network,
+with nothing hardcoded. Running the API
+through a reverse proxy or a tunnel instead? That is a different question — the
+bridge is a local lane, and forwarded traffic is refused on purpose.
+
 Recipes remain the specialization: use one when a site needs its own actions,
 extraction schema, pace, or the `turbo` layer.
 

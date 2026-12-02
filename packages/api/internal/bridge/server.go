@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -25,10 +26,21 @@ import (
 type Server struct {
 	state *State
 	log   *slog.Logger
+	peers *PeerPolicy
 
 	mu      sync.Mutex
 	conn    *client
 	pending map[string]chan Message
+}
+
+// Option configures the listener at construction time.
+type Option func(*Server)
+
+// WithTrustedPeers extends the bridge socket beyond loopback. Only needed when
+// the API cannot see a loopback peer — a published Docker port rewrites the
+// source address to the bridge gateway. Entries are IPs, CIDRs or hostnames.
+func WithTrustedPeers(entries ...string) Option {
+	return func(s *Server) { s.peers = NewPeerPolicy(entries, s.log) }
 }
 
 // AllowsOrigin reports whether the bridge may drive an origin without a recipe.
@@ -61,22 +73,31 @@ type client struct {
 }
 
 // NewServer builds the bridge listener over a state dir.
-func NewServer(state *State, logger *slog.Logger) *Server {
+func NewServer(state *State, logger *slog.Logger, opts ...Option) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
+	s := &Server{
 		state:   state,
 		log:     logger,
 		pending: map[string]chan Message{},
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
+
+// TrustedPeers reports the extra peers the socket accepts, for the startup log.
+func (s *Server) TrustedPeers() []string { return s.peers.Entries() }
 
 // Start rotates the pairing code on a ticker until ctx is done, so a stale
 // code cannot sit in a screenshot of the terminal forever.
 func (s *Server) Start(ctx context.Context) {
 	go func() {
-		t := time.NewTicker(CodeTTL / 2)
+		t := time.NewTicker(s.state.CodeTTL() / 2)
 		defer t.Stop()
 		for {
 			select {
@@ -95,10 +116,17 @@ func (s *Server) Code() string { return s.state.Code() }
 // ServeWS upgrades one loopback connection and serves it until it closes.
 // Mounted outside the /v1 auth group: the extension is not an API-key client.
 func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
-	if !remoteIsLoopback(r) {
-		s.state.Audit(AuditEvent{Event: "refuse", Note: "non-loopback connection from " + r.RemoteAddr})
-		http.Error(w, "bridge: loopback only", http.StatusForbidden)
+	peer, peerOK := peerAddr(r)
+	if !peerOK || !peerIsTrusted(r, peer, s.peers) {
+		s.state.Audit(AuditEvent{Event: "refuse", Note: "non-local connection from " + r.RemoteAddr})
+		http.Error(w, "bridge: local clients only", http.StatusForbidden)
 		return
+	}
+	if !peer.IsLoopback() {
+		// Worth a line every time: this is the one path where the peer check was
+		// switched off by configuration rather than proven by the address.
+		s.state.Audit(AuditEvent{Event: "trusted-peer", Note: "accepted " + peer.String()})
+		s.log.Info("bridge: accepted a configured non-loopback peer", "peer", peer.String())
 	}
 	if !hostIsLoopback(r.Host) {
 		s.state.Audit(AuditEvent{Event: "refuse", Note: "non-loopback Host header " + r.Host})
@@ -384,6 +412,10 @@ func (s *Server) handle(c *client, msg Message) {
 		s.send(c, Message{
 			Type: MsgPairOK, Token: token, ServerKey: serverKey, Nonce: want,
 			Proof: PairProof(msg.Code, want, token, serverKey),
+			// The popup draws the allowlist as soon as it is paired. A second
+			// status frame would do it too, but every client would then have to
+			// expect a frame it did not ask for.
+			Allowed: s.state.AllowedOrigins(),
 		})
 		s.state.Audit(AuditEvent{Event: "pair", Note: c.browser + " " + c.version})
 		s.log.Info("bridge: device paired", "browser", c.browser, "version", c.version)
@@ -458,19 +490,34 @@ func hostIsLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// remoteIsLoopback refuses anything that is not a direct loopback peer. The
-// proxy-header check matters because a tunnelled deployment would otherwise
-// forward a remote client onto 127.0.0.1 and look local.
-func remoteIsLoopback(r *http.Request) bool {
+// peerIsTrusted refuses anything that is not a local peer. The proxy-header
+// check matters because a tunnelled deployment would otherwise forward a remote
+// client onto 127.0.0.1 and look local. Loopback is trusted outright; every
+// other address must be named in BRIDGE_TRUSTED_PEERS, which is how a
+// containerised API gets its peer back (Docker rewrites a published port's
+// source to the bridge gateway).
+func peerIsTrusted(r *http.Request, peer netip.Addr, policy *PeerPolicy) bool {
 	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-Ip") != "" {
 		return false
 	}
+	if peer.IsLoopback() {
+		return true
+	}
+	return policy.Allows(peer)
+}
+
+// peerAddr is the connection's source address, unmapped so an IPv4 peer that
+// arrived over an IPv6 socket still compares against IPv4 prefixes.
+func peerAddr(r *http.Request) (netip.Addr, bool) {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
 }
 
 func originOf(raw string) string {

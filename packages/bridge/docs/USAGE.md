@@ -483,6 +483,7 @@ hundred tabs on a real session.
 | Badge `off` | No connection | Is the API running? Is the port in the popup right? Is another Tomoshibi holding the port? |
 | Badge `pair`, no pair box | Not connected yet | The pair box appears only once the socket is up |
 | Badge `err`, "it does not hold our pairing key" | The server was reinstalled or its state deleted | Popup → **Forget** → `tomoshibi bridge code` → pair again |
+| Badge `err`, `/bridge` answers `403 local clients only` | The API runs in a container: publishing a port rewrites your address to the network's gateway, so the socket looks remote | Set `BRIDGE_TRUSTED_PEERS=host-gateway` (the compose file does it for you) — see the API README's Docker note |
 | The code is rejected | Codes rotate every 10 min, work once, and burn after 10 wrong guesses | Get a fresh one |
 | A tab opens and the fetch fails | Expected on the first crack at a new origin | Check the error code below |
 | Nothing happens at all | The worker is asleep, or the extension was reloaded | Open the popup (wakes it), or toggle the extension off/on |
