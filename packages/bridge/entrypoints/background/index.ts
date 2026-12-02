@@ -204,6 +204,14 @@ export default defineBackground(() => {
     const old = ws;
     ws = null;
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    // The old socket's onclose cannot report this: it sees `socket !== ws` and
+    // returns. Without clearing the flags here the popup keeps claiming
+    // "Connected" while there is no socket at all, so a Pair click is sent to
+    // nothing (send() finds no OPEN socket) and the user sees it do nothing.
+    connected = false;
+    verified = false;
+    paired = false;
+    broadcast();
     if (old) {
       try {
         old.close();

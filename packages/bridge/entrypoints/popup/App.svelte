@@ -54,13 +54,25 @@
   async function pair() {
     // Read the element rather than a bound copy: a paste, an autofill or a
     // scripted click must send what is actually in the box.
-    const code = (codeEl?.value || "").trim();
+    const code = (codeEl?.value || '').trim();
     if (!/^\d{6}$/.test(code)) {
       localError = "The code is the 6 digits from `tomoshibi bridge code`.";
       return;
     }
     localError = "";
-    await browser.runtime.sendMessage({ kind: "pair", code });
+    // A socket that has just been pointed at a new port reconnects in ~150ms,
+    // and the page can outlive the service worker. Ask again rather than
+    // dropping the click on the floor: nothing is sent while there is no open
+    // socket, so a retry costs no pairing attempt.
+    let sent = false;
+    for (let attempt = 0; attempt < 12 && !sent; attempt++) {
+      const reply = (await browser.runtime.sendMessage({ kind: "pair", code })) as
+        | { sent?: boolean }
+        | undefined;
+      sent = !!reply?.sent;
+      if (!sent) await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (!sent) localError = "Tomoshibi is not answering yet — try Pair again in a moment.";
     setTimeout(refresh, 400);
   }
 
@@ -137,32 +149,34 @@
     <span id="dot" class="dot {dot}" title={pill} aria-label={pill}></span>
   </header>
 
-  {#if showPair}
-    <section id="pairBox" class="card">
-      <div class="cardHead">
-        <h2>Pair this browser</h2>
-        <span class="tag">one-time</span>
-      </div>
-      <div class="codeRow">
-        <input
-          id="code"
-          bind:this={codeEl}
-          inputmode="numeric"
-          maxlength="6"
-          placeholder="000000"
-          aria-label="Pairing code"
-        />
-        <button id="pairBtn" class="primary" onclick={pair}>Pair</button>
-      </div>
-      <button class="ghost" onclick={fetchCode} disabled={fetching}>
-        {fetching ? "Asking Tomoshibi…" : "Get the code from Tomoshibi"}
-      </button>
-      <p class="hint">
-        No code? <code>tomoshibi bridge code</code>. It is used once and lasts
-        weeks.
-      </p>
-    </section>
-  {/if}
+  <!-- Rendered always and hidden with the attribute, rather than {#if}: the
+       E2E harness uses #pairBtn's presence as its "module script has run"
+       signal, and a conditional element makes that wait time out before the
+       socket connects. `hidden` also keeps the DOM stable for a11y tools. -->
+  <section id="pairBox" class="card" hidden={!showPair}>
+    <div class="cardHead">
+      <h2>Pair this browser</h2>
+      <span class="tag">one-time</span>
+    </div>
+    <div class="codeRow">
+      <input
+        id="code"
+        bind:this={codeEl}
+        inputmode="numeric"
+        maxlength="6"
+        placeholder="000000"
+        aria-label="Pairing code"
+      />
+      <button id="pairBtn" class="primary" onclick={pair}>Pair</button>
+    </div>
+    <button class="ghost" onclick={fetchCode} disabled={fetching}>
+      {fetching ? "Asking Tomoshibi…" : "Get the code from Tomoshibi"}
+    </button>
+    <p class="hint">
+      No code? <code>tomoshibi bridge code</code>. It is used once and lasts
+      weeks.
+    </p>
+  </section>
 
   <section class="card">
     <div class="kv">
