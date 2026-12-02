@@ -1222,7 +1222,7 @@ export function createExtractHandler(client: TomoshiClient) {
               "",
               `\`${s.pairing_code}\``,
               "",
-              "Open the bridge extension popup, enter this code, and press Pair. It rotates every 10 minutes and works once.",
+              "Open the bridge extension popup, enter this code, and press Pair. One code pairs one browser; after that the browser stays paired until it is unpaired.",
             );
           } else if (s.paired.length === 0) {
             lines.push(

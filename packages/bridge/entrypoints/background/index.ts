@@ -292,6 +292,7 @@ export default defineBackground(() => {
         await browser.storage.local.set({ token: msg.token, serverKey: msg.server_key });
         verified = true;
         paired = true;
+        if (Array.isArray(msg.allowed)) allowed = msg.allowed.map(String);
         lastError = '';
         badge('on', '#15803d');
         broadcast();
