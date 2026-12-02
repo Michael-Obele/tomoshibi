@@ -1,42 +1,51 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { browser } from 'wxt/browser';
-  import { DEFAULT_PORT, type BridgeState } from '../../utils/protocol';
+  import { onMount } from "svelte";
+  import { browser } from "wxt/browser";
+  import { DEFAULT_PORT, type BridgeState } from "../../utils/protocol";
 
   const EMPTY: BridgeState = {
     connected: false,
     paired: false,
     paused: false,
-    lastError: '',
+    lastError: "",
     port: DEFAULT_PORT,
     allowed: [],
     lastRun: null,
   };
 
-  let state = $state<BridgeState>({ ...EMPTY });
+  // Deliberately not called `state`: Svelte reads `$name` as "the store in
+  // variable `name`", so `let state = $state(...)` makes `$state` resolve to a
+  // subscription of the variable being declared — a circular initializer that
+  // TypeScript reports as "used before its declaration".
+  let view = $state<BridgeState>({ ...EMPTY });
   let codeEl = $state<HTMLInputElement>();
   let portEl = $state<HTMLInputElement>();
-  let localError = $state('');
+  let localError = $state("");
 
-  const dot = $derived(!state.connected ? 'off' : state.paired ? 'on' : 'pair');
+  const dot = $derived(!view.connected ? "off" : view.paired ? "on" : "pair");
   const headline = $derived(
-    !state.connected
-      ? 'Not connected — is Tomoshibi running?'
-      : state.paired
-        ? 'Connected and paired.'
-        : 'Connected, not paired.',
+    !view.connected
+      ? "Not connected — is Tomoshibi running?"
+      : view.paired
+        ? "Connected and paired."
+        : "Connected, not paired.",
   );
-  const showPair = $derived(state.connected && !state.paired);
-  const error = $derived(localError || state.lastError);
-  const pill = $derived(!state.connected ? 'Offline' : state.paired ? 'Ready' : 'Pairing');
+  const showPair = $derived(view.connected && !view.paired);
+  const error = $derived(localError || view.lastError);
+  const pill = $derived(
+    !view.connected ? "Offline" : view.paired ? "Ready" : "Pairing",
+  );
 
   let fetching = $state(false);
 
   async function refresh() {
     try {
-      const next = (await browser.runtime.sendMessage({ kind: 'status' })) as BridgeState | undefined;
-      if (next) state = { ...EMPTY, ...next };
-      if (portEl && document.activeElement !== portEl) portEl.value = String(state.port || DEFAULT_PORT);
+      const next = (await browser.runtime.sendMessage({ kind: "status" })) as
+        | BridgeState
+        | undefined;
+      if (next) view = { ...EMPTY, ...next };
+      if (portEl && document.activeElement !== portEl)
+        portEl.value = String(view.port || DEFAULT_PORT);
     } catch {
       /* the worker is asleep; the next broadcast wakes the popup */
     }
@@ -45,29 +54,29 @@
   async function pair() {
     // Read the element rather than a bound copy: a paste, an autofill or a
     // scripted click must send what is actually in the box.
-    const code = (codeEl?.value || '').trim();
+    const code = (codeEl?.value || "").trim();
     if (!/^\d{6}$/.test(code)) {
-      localError = 'The code is the 6 digits from `tomoshibi bridge code`.';
+      localError = "The code is the 6 digits from `tomoshibi bridge code`.";
       return;
     }
-    localError = '';
-    await browser.runtime.sendMessage({ kind: 'pair', code });
+    localError = "";
+    await browser.runtime.sendMessage({ kind: "pair", code });
     setTimeout(refresh, 400);
   }
 
   async function togglePause(event: Event) {
     const on = (event.currentTarget as HTMLInputElement).checked;
-    await browser.runtime.sendMessage({ kind: 'pause', on });
+    await browser.runtime.sendMessage({ kind: "pause", on });
   }
 
   async function savePort() {
     const port = Number(portEl?.value) || DEFAULT_PORT;
-    await browser.runtime.sendMessage({ kind: 'port', port });
+    await browser.runtime.sendMessage({ kind: "port", port });
     setTimeout(refresh, 600);
   }
 
   async function forget() {
-    await browser.runtime.sendMessage({ kind: 'forget' });
+    await browser.runtime.sendMessage({ kind: "forget" });
     setTimeout(refresh, 600);
   }
 
@@ -77,16 +86,19 @@
   async function fetchCode() {
     if (fetching) return;
     fetching = true;
-    localError = '';
+    localError = "";
     try {
-      const port = Number(portEl?.value) || state.port || DEFAULT_PORT;
-      const res = await fetch(`http://127.0.0.1:${port}/v1/bridge?code=1`, { cache: 'no-store' });
+      const port = Number(portEl?.value) || view.port || DEFAULT_PORT;
+      const res = await fetch(`http://127.0.0.1:${port}/v1/bridge?code=1`, {
+        cache: "no-store",
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = (await res.json()) as { pairing_code?: string };
-      if (!body.pairing_code) throw new Error('no code in the response');
+      if (!body.pairing_code) throw new Error("no code in the response");
       if (codeEl) codeEl.value = body.pairing_code;
     } catch {
-      localError = 'Could not ask Tomoshibi for a code — run `tomoshibi bridge code` and type it instead.';
+      localError =
+        "Could not ask Tomoshibi for a code — run `tomoshibi bridge code` and type it instead.";
     } finally {
       fetching = false;
     }
@@ -95,7 +107,7 @@
   onMount(() => {
     refresh();
     const listener = (msg: { kind?: string; connected?: boolean }) => {
-      if (msg?.kind === 'state') refresh();
+      if (msg?.kind === "state") refresh();
     };
     browser.runtime.onMessage.addListener(listener as never);
     // Once the socket is up and nothing is paired, fetch the code so the box is
@@ -110,7 +122,7 @@
   });
 
   function ms(n: number | undefined) {
-    if (!n) return '—';
+    if (!n) return "—";
     return n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(1)} s`;
   }
 </script>
@@ -143,9 +155,12 @@
         <button id="pairBtn" class="primary" onclick={pair}>Pair</button>
       </div>
       <button class="ghost" onclick={fetchCode} disabled={fetching}>
-        {fetching ? 'Asking Tomoshibi…' : 'Get the code from Tomoshibi'}
+        {fetching ? "Asking Tomoshibi…" : "Get the code from Tomoshibi"}
       </button>
-      <p class="hint">No code? <code>tomoshibi bridge code</code>. It is used once and lasts weeks.</p>
+      <p class="hint">
+        No code? <code>tomoshibi bridge code</code>. It is used once and lasts
+        weeks.
+      </p>
     </section>
   {/if}
 
@@ -153,150 +168,109 @@
     <div class="kv">
       <span class="k">Port</span>
       <span class="v portRow">
-        <input id="port" bind:this={portEl} inputmode="numeric" value={DEFAULT_PORT} aria-label="Tomoshibi port" />
+        <input
+          id="port"
+          bind:this={portEl}
+          inputmode="numeric"
+          value={DEFAULT_PORT}
+          aria-label="Tomoshibi port"
+        />
         <button id="savePort" onclick={savePort}>Save</button>
       </span>
     </div>
     <label class="kv">
       <span class="k">Pause</span>
       <span class="v">
-        <input id="pause" type="checkbox" checked={state.paused} onchange={togglePause} />
+        <input
+          id="pause"
+          type="checkbox"
+          checked={view.paused}
+          onchange={togglePause}
+        />
       </span>
     </label>
     <p class="hint">Paused: the browser stops answering Tomoshibi's fetches.</p>
   </section>
 
-  {#if state.paired && state.allowed && state.allowed.length}
+  {#if view.paired && view.allowed && view.allowed.length}
     <section class="card">
       <div class="cardHead">
         <h2>Allowed origins</h2>
-        <span class="tag">{state.allowed.length}</span>
+        <span class="tag">{view.allowed.length}</span>
       </div>
       <ul class="chips">
-        {#each state.allowed.slice(0, 6) as origin (origin)}
+        {#each view.allowed.slice(0, 6) as origin (origin)}
           <li class="chip">{origin}</li>
         {/each}
-        {#if state.allowed.length > 6}
-          <li class="chip more">+{state.allowed.length - 6}</li>
+        {#if view.allowed.length > 6}
+          <li class="chip more">+{view.allowed.length - 6}</li>
         {/if}
       </ul>
     </section>
   {/if}
 
-  {#if state.lastRun}
+  {#if view.lastRun}
     <section class="card lastRun">
       <span class="k">Last run</span>
-      <span class="v">{state.lastRun.origin}</span>
-      <span class="dim">{state.lastRun.actions} actions · {ms(state.lastRun.ms)}</span>
+      <span class="v">{view.lastRun.origin}</span>
+      <span class="dim">
+        {view.lastRun.actions} actions · {ms(view.lastRun.ms)}
+      </span>
     </section>
   {/if}
 
   <footer>
-    <button id="forgetBtn" class="danger" onclick={forget}>Forget this browser</button>
-    <p class="hint">Forget only if Tomoshibi was reinstalled or its state deleted.</p>
+    <button id="forgetBtn" class="danger" onclick={forget}>
+      Forget this browser
+    </button>
+    <p class="hint">
+      Forget only if Tomoshibi was reinstalled or its state deleted.
+    </p>
   </footer>
   <p id="err" class="err" role="status">{error}</p>
 </main>
 
 <style>
+  /* Dark only, by design: a popup is a small lamp in a corner of the screen,
+     and following the OS into a white sheet undoes the whole point. Every
+     colour is a token, so contrast is decided here rather than by opacity
+     over an unknown background. */
   :global(:root) {
-    color-scheme: light dark;
+    color-scheme: dark;
+    --bg: #131110;
+    --panel: #1c1917;
+    --field: #262220;
+    --line: rgba(255, 255, 255, 0.1);
+    --line-strong: rgba(255, 255, 255, 0.16);
+    --text: #f2ece5;
+    --muted: #a8a09a;
+    --lantern: #f5a524;
+    --ok: #34d399;
+    --warn: #f5a524;
+    --bad: #f87171;
   }
   :global(body) {
-    font: 13px/1.45 system-ui, sans-serif;
     margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font:
+      13px/1.45 system-ui,
+      -apple-system,
+      "Segoe UI",
+      sans-serif;
   }
   main {
     width: 340px;
     padding: 14px 14px 12px;
     box-sizing: border-box;
+    background: var(--bg);
+    color: var(--text);
   }
   h1 {
     font-size: 13px;
+    font-weight: 600;
     margin: 0 0 2px;
     letter-spacing: 0.01em;
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #9ca3af;
-    flex: none;
-  }
-  .dot.on {
-    background: #16a34a;
-  }
-  .dot.off {
-    background: #dc2626;
-  }
-  .dot.pair {
-    background: #d97706;
-  }
-  p {
-    margin: 6px 0;
-  }
-  .muted {
-    opacity: 0.72;
-  }
-  .small {
-    font-size: 11.5px;
-  }
-  .err {
-    color: #dc2626;
-    min-height: 1em;
-  }
-  input:not([type='checkbox']) {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 6px;
-    margin: 4px 0;
-    font: inherit;
-    border-radius: 4px;
-    border: 1px solid rgba(128, 128, 128, 0.45);
-    background: transparent;
-    color: inherit;
-  }
-  button {
-    padding: 6px;
-    font: inherit;
-    cursor: pointer;
-    margin: 4px 0;
-    border-radius: 4px;
-    border: 1px solid rgba(128, 128, 128, 0.45);
-    background: rgba(128, 128, 128, 0.12);
-    color: inherit;
-  }
-  button:hover {
-    background: rgba(128, 128, 128, 0.22);
-  }
-  .split {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-  .row {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-    margin-top: 8px;
-  }
-  hr {
-    border: none;
-    border-top: 1px solid rgba(128, 128, 128, 0.3);
-    margin: 10px 0;
-  }
-  code {
-    font-size: 11.5px;
-  }
-
-  /* --- lantern theme: warm accent, quiet surfaces, one clear action --- */
-  :global(:root) {
-    --lantern: #f0a020;
-    --ok: #17a34a;
-    --warn: #d97706;
-    --bad: #dc2626;
-    --line: rgba(128, 128, 128, 0.25);
-    --surface: rgba(128, 128, 128, 0.06);
   }
   .head {
     display: flex;
@@ -322,13 +296,19 @@
   .lead {
     margin: 0;
     font-size: 11.5px;
-    opacity: 0.75;
+    color: var(--muted);
   }
   .dot {
-    margin-top: 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    margin-top: 5px;
+    background: var(--muted);
   }
   .dot.on {
     background: var(--ok);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
   }
   .dot.off {
     background: var(--bad);
@@ -336,9 +316,43 @@
   .dot.pair {
     background: var(--warn);
   }
+  p {
+    margin: 6px 0;
+  }
+  .err {
+    color: var(--bad);
+    min-height: 1em;
+  }
+  input:not([type="checkbox"]) {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 8px;
+    margin: 4px 0;
+    font: inherit;
+    color: var(--text);
+    background: var(--field);
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+  }
+  button {
+    padding: 7px 10px;
+    margin: 4px 0;
+    font: inherit;
+    cursor: pointer;
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+  }
+  button:hover {
+    background: rgba(255, 255, 255, 0.11);
+  }
+  code {
+    font-size: 11.5px;
+  }
   .card {
     border: 1px solid var(--line);
-    background: var(--surface);
+    background: var(--panel);
     border-radius: 10px;
     padding: 10px;
     margin: 8px 0;
@@ -355,14 +369,14 @@
     font-weight: 600;
     letter-spacing: 0.06em;
     text-transform: uppercase;
-    opacity: 0.66;
+    color: var(--muted);
   }
   .tag {
     font-size: 10px;
     padding: 1px 7px;
     border-radius: 999px;
-    background: rgba(128, 128, 128, 0.18);
-    opacity: 0.85;
+    color: var(--muted);
+    background: rgba(255, 255, 255, 0.08);
   }
   .codeRow {
     display: grid;
@@ -385,6 +399,7 @@
     padding: 8px 14px;
   }
   .primary:hover {
+    background: var(--lantern);
     filter: brightness(1.07);
   }
   .ghost {
@@ -401,7 +416,7 @@
   }
   .k {
     font-size: 11px;
-    opacity: 0.62;
+    color: var(--muted);
   }
   .v {
     font-size: 12px;
@@ -428,10 +443,11 @@
     font-size: 10.5px;
     padding: 2px 7px;
     border-radius: 999px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
+    color: var(--text);
   }
   .chip.more {
-    opacity: 0.6;
+    color: var(--muted);
   }
   .lastRun {
     display: flex;
@@ -440,7 +456,7 @@
   }
   .dim {
     font-size: 11px;
-    opacity: 0.6;
+    color: var(--muted);
   }
   footer {
     margin-top: 10px;
@@ -452,12 +468,12 @@
     border-color: color-mix(in srgb, var(--bad) 40%, transparent);
   }
   .danger:hover {
-    background: color-mix(in srgb, var(--bad) 10%, transparent);
+    background: color-mix(in srgb, var(--bad) 12%, transparent);
   }
   .hint {
     margin: 6px 0 0;
     font-size: 10.5px;
-    opacity: 0.6;
+    color: var(--muted);
   }
   button:disabled {
     opacity: 0.55;
@@ -467,5 +483,9 @@
   button:focus-visible {
     outline: 2px solid var(--lantern);
     outline-offset: 1px;
+  }
+  /* The popup is sized by its own content, so no scroll chaining to the page. */
+  :global(html) {
+    background: var(--bg);
   }
 </style>
