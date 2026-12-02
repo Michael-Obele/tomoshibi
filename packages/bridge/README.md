@@ -128,8 +128,8 @@ name any host. Nothing is read until a fetch names a URL.
 - The socket is loopback-only, and Tomoshibi refuses any `http(s)` origin: a
   web page in your own browser is a loopback peer too, so only extension
   origins (and clients that send no Origin at all) are accepted.
-- Pairing is mutual. The code rotates every 10 minutes, works once, and ten
-  wrong guesses burn it; the extension verifies the server's proof with the
+- Pairing is mutual. The code lasts 30 days, is used up by the first pair, and
+  ten wrong guesses burn it; the extension verifies the server's proof with the
   code you typed before it stores anything.
 - Every fetch is written to Tomoshibi's `access.log.jsonl`: recipe, lane,
   origin, result.

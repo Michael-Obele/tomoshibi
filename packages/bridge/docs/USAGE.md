@@ -114,8 +114,8 @@ Paste them into the popup's **6-digit code** box and press **Pair this browser**
 
 Facts worth knowing:
 
-- The code **rotates every 10 minutes**, and again after every successful pair —
-  a code works exactly once.
+- The code **lasts 30 days** (`BRIDGE_CODE_TTL` overrides it) and is used up by
+  the first pair — a code works exactly once.
 - **Ten wrong guesses burn it.** Ask for a new one.
 - The server stores only a SHA-256 of each token; the plaintext token exists once,
   in the reply the extension saves. It goes out only after the server proves it
@@ -484,7 +484,7 @@ hundred tabs on a real session.
 | Badge `pair`, no pair box | Not connected yet | The pair box appears only once the socket is up |
 | Badge `err`, "it does not hold our pairing key" | The server was reinstalled or its state deleted | Popup → **Forget** → `tomoshibi bridge code` → pair again |
 | Badge `err`, `/bridge` answers `403 local clients only` | The API runs in a container: publishing a port rewrites your address to the network's gateway, so the socket looks remote | Set `BRIDGE_TRUSTED_PEERS=host-gateway` (the compose file does it for you) — see the API README's Docker note |
-| The code is rejected | Codes rotate every 10 min, work once, and burn after 10 wrong guesses | Get a fresh one |
+| The code is rejected | A code is used up by the first pair, and ten wrong guesses burn it | Get a fresh one from the popup's **Get the code** button, or `tomoshibi bridge code` |
 | A tab opens and the fetch fails | Expected on the first crack at a new origin | Check the error code below |
 | Nothing happens at all | The worker is asleep, or the extension was reloaded | Open the popup (wakes it), or toggle the extension off/on |
 | Chrome refuses to load the folder | You picked the source directory | Pick `.output/chrome-mv3` (or the unzipped release folder), not the package folder |

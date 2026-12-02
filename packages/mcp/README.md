@@ -167,7 +167,7 @@ terminal. `tomoshi_extract` action=`bridge`:
 
 | `op` | What it does |
 | --- | --- |
-| `status` | port, paired browsers, allowed origins. Add `code: true` to include the current 6-digit pairing code (it rotates every 10 minutes and works once) |
+| `status` | port, paired browsers, allowed origins. Add `code: true` to include the current 6-digit pairing code (it lasts 30 days and pairs one browser) |
 | `allow` | `hosts: ["example.com", "*.example.com"]` — clears a `428 consent-required` |
 | `deny` | `hosts: [...]` — take a host back off the allowlist |
 | `unpair` | `name: "<device>"`, or `all`, revokes a browser |

@@ -180,7 +180,7 @@ out to the API on loopback (`ws://127.0.0.1:7431/bridge`) and fetches the page
 
 ```bash
 # 1. Start the API; it prints a pairing code (also shown by the CLI).
-tomoshibi bridge code          # 6 digits, rotates every 10 minutes
+tomoshibi bridge code          # 6 digits, valid for 30 days, used once
 # 2. Load packages/bridge's build in chrome://extensions, paste the code in its popup.
 
 # 3. Ask for the browser. No YAML, no pack.

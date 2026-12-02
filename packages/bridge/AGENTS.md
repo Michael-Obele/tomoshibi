@@ -112,7 +112,7 @@ cd packages/api && go run ./cmd/api
 
 # 3. Pair
 cd packages/api
-go run ./cmd/tomoshibi bridge code     # 6 digits, 10 min TTL
+go run ./cmd/tomoshibi bridge code     # 6 digits, 30-day TTL
 go run ./cmd/tomoshibi bridge status   # port + paired devices
 go run ./cmd/tomoshibi bridge unpair   # revokes a live socket
 go run ./cmd/tomoshibi access log -n 5 # the audit trail
@@ -181,8 +181,9 @@ not guessed.
 - The pinned tab is left open on a handoff on purpose (D16). Do not add cleanup.
 - The CLI reads the state dir; it does not create it. Before the API has run
   once, `bridge code` and `bridge status` exit 1.
-- The pairing code rotates on success, on its 10 min TTL, and after ten wrong
-  guesses. A test that hardcodes a code will flake.
+- The pairing code rotates after the first successful pair, after ten wrong
+  guesses, and when its TTL (`BRIDGE_CODE_TTL`, default 30 days) runs out. A
+  test that hardcodes a code will flake, but a code now outlives the test run.
 
 ## Definition of done
 
