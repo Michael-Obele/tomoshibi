@@ -35,6 +35,11 @@
   const pill = $derived(
     !view.connected ? "Offline" : view.paired ? "Ready" : "Pairing",
   );
+  // Control sessions the background is hosting (M3). Undefined on an older
+  // worker, so default to zero rather than a NaN count.
+  const sessions = $derived(view.controlSessions ?? 0);
+  const onboardingUrl = $derived(browser.runtime.getURL('/onboarding.html'));
+  const optionsUrl = $derived(browser.runtime.getURL('/options.html'));
 
   let fetching = $state(false);
 
@@ -146,6 +151,9 @@
       <h1>Tomoshibi Bridge</h1>
       <p id="state" class="lead">{headline}</p>
     </div>
+    {#if sessions > 0}
+      <span id="sessions" class="tag">{sessions} session{sessions === 1 ? '' : 's'}</span>
+    {/if}
     <span id="dot" class="dot {dot}" title={pill} aria-label={pill}></span>
   </header>
 
@@ -234,6 +242,10 @@
   {/if}
 
   <footer>
+    <nav class="links">
+      <a id="openOnboarding" href={onboardingUrl}>Setup</a>
+      <a id="openOptions" href={optionsUrl}>Settings</a>
+    </nav>
     <button id="forgetBtn" class="danger" onclick={forget}>
       Forget this browser
     </button>
@@ -474,6 +486,20 @@
   }
   footer {
     margin-top: 10px;
+  }
+  .links {
+    display: flex;
+    gap: 14px;
+    margin-bottom: 10px;
+  }
+  .links a {
+    color: var(--muted);
+    font-size: 12px;
+    text-decoration: none;
+  }
+  .links a:hover {
+    color: var(--text);
+    text-decoration: underline;
   }
   .danger {
     width: 100%;

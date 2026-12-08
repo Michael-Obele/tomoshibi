@@ -23,6 +23,11 @@ answers `fetch` messages by driving a real tab and reading it back:
 - **turbo** (per-recipe `io: turbo`) — attaches `chrome.debugger` for trusted
   CDP input and full-page screenshots. Chrome only; shows the debugging infobar
   while a fetch runs.
+- **Control** (`tomoshi_control`) — a persistent agent tab the MCP drives:
+  snapshot with refs, click, fill, type, press, scroll, wait, read text,
+  screenshot, capture network and console, answer dialogs, upload files. The Go
+  API owns the session; the extension relays it. Scripting by default, turbo for
+  the CDP-only powers.
 
 A challenge page (Cloudflare, Turnstile, a login wall) stops the run as
 *awaiting-human*: the tab stays open, you clear it, and the next fetch
@@ -119,6 +124,14 @@ pause switch. The toolbar badge says which state it is in: green `on` means
 paired and connected, amber `pair` means connected but unpaired, grey-red `off`
 means no connection, red `err` means the last attempt failed (the popup shows
 why).
+
+The rest of the UI:
+
+- **Onboarding** (opens on install): connect your agent, with an "ask your agent"
+  path and a do-it-yourself pairing path.
+- **Options**: behaviour settings, the API port, and diagnostics.
+- **Side panel** (Chrome): the live control run, a waiting card when the agent
+  needs you, and a clearable history.
 
 The manifest asks for `host_permissions: ["<all_urls>"]`, because a recipe may
 name any host. Nothing is read until a fetch names a URL.

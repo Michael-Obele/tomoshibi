@@ -5,7 +5,7 @@
 
 import {
   resetRunDir, buildBinaries, startFixtureSite, startAPI, writePack, installPack, verifyPack,
-  scrape, readState, STATE_DIR, BRIDGE_DIR, API_PORT, check, assertAllPassed,
+  scrape, readState, STATE_DIR, BRIDGE_DIR, API_PORT, REPO, check, assertAllPassed,
 } from './harness';
 import { ensureExtensionBuild } from './harness';
 import { readFileSync } from 'node:fs';
@@ -67,8 +67,8 @@ class FakeExtension {
     });
   }
 
-  hello() {
-    this.send({ type: 'hello', protocol: 1, browser: 'e2e-fake', version: '0.0.1' });
+  hello(features?: string[]) {
+    this.send({ type: 'hello', protocol: 1, browser: 'e2e-fake', version: '0.0.1', features });
   }
 
   close() {
@@ -148,7 +148,9 @@ try {
 
   const ext2 = new FakeExtension();
   await ext2.connect();
-  ext2.hello();
+  // Advertise the control lane the way the real extension does, so status can
+  // echo what both sides support.
+  ext2.hello(['control']);
   const ch2 = await ext2.waitFrame('challenge');
   // The steady-state handshake: verify the server before releasing the token.
   const serverProof = await hmacHex(ext.serverKey, `tomoshibi-srv|${ch2.nonce}`);
@@ -158,6 +160,8 @@ try {
   ext2.send({ type: 'auth', token: ext.token, nonce: ch2.nonce });
   const status = await ext2.waitFrame('status');
   check('stored token re-authenticates without a code', status.paired === true, JSON.stringify(status));
+  check('the control feature is negotiated and echoed in status',
+    Array.isArray(status.features) && status.features.includes('control'), JSON.stringify(status.features));
   // The newest connection owns the bridge (a browser restart must not leave a
   // zombie in charge), so every later step speaks through ext2, and the older
   // socket has to be closed by the server, not merely ignored.
@@ -217,7 +221,18 @@ try {
     fetchLines.length >= 3 && fetchLines.every((e) => e.origin && e.recipe),
     JSON.stringify(fetchLines.slice(-3)));
 
-  // 6. Authentication failures, in both shapes. These replace the connection,
+  // 6. Control lane (M0). The Go method has no HTTP endpoint in the spike, so
+  //    the round-trip lives in the bridge package's E2E test and this check
+  //    runs it: open a tab, Page.navigate + Runtime.evaluate, close.
+  const controlRun = Bun.spawnSync(
+    ['go', 'test', './internal/bridge', '-run', 'TestControlRoundtrip', '-count=1', '-v'],
+    { cwd: REPO, stdout: 'pipe', stderr: 'pipe' },
+  );
+  check('control lane round-trip: open, CDP navigate/evaluate, close',
+    controlRun.exitCode === 0,
+    `${controlRun.stdout?.toString() ?? ''}${controlRun.stderr?.toString() ?? ''}`.slice(-800));
+
+  // 7. Authentication failures, in both shapes. These replace the connection,
   //    so they come after everything that needs a paired browser.
   const ext3 = new FakeExtension();
   await ext3.connect();
@@ -244,13 +259,25 @@ try {
   }
   check('the refused socket is closed', ext4.ws?.readyState === WebSocket.CLOSED, `readyState=${ext4.ws?.readyState}`);
 
-  // 7. Offline bridge: no extension connected means a clear error, not a hang.
+  // 8. Offline bridge: no extension connected means a clear error, not a hang.
   current.close();
   await Bun.sleep(300);
   const offline = await scrape({ url: `http://localhost:${7445}/search` });
   check('offline bridge fails with a readable error',
     offline.status === 500 && String(offline.json?.error || '').includes('no browser connected'),
     JSON.stringify(offline.json));
+
+  // 9. Negotiation is additive: a peer that never advertises control gets the
+  //    same status frame it always got (no features field at all).
+  const extPlain = new FakeExtension();
+  await extPlain.connect();
+  extPlain.hello();
+  const chPlain = await extPlain.waitFrame('challenge');
+  extPlain.send({ type: 'auth', token: ext.token, nonce: chPlain.nonce });
+  const plainStatus = await extPlain.waitFrame('status');
+  check('a peer without control features sees no feature list',
+    plainStatus.features === undefined, JSON.stringify(plainStatus));
+  extPlain.close();
 } finally {
   api.kill();
   site.stop();

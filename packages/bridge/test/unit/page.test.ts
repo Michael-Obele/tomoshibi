@@ -1,10 +1,17 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
+  clickTarget,
+  fillTarget,
+  handoffCard,
   pageMotion,
   pageTreeDom,
   readPage,
+  readText,
+  removeHandoffCard,
   scrollAndCollect,
   settlePage,
+  snapshotPage,
+  targetAttrs,
 } from '../../utils/page';
 
 // A stub animation in the exact shape the settle predicate inspects.
@@ -169,5 +176,150 @@ describe('readPage', () => {
     expect(page.text.length).toBeLessThanOrEqual(10);
     expect(page.html.length).toBeLessThanOrEqual(50);
     expect(page.truncated).toBe(true);
+  });
+});
+
+// happy-dom has no layout, so every element measures 0x0. A snapshot treats a
+// zero-size control as invisible and would skip all of them; the stub gives the
+// fixture a real box so the test exercises the ref logic, not the layout gap.
+function stubRects(): () => void {
+  const original = Element.prototype.getBoundingClientRect;
+  Element.prototype.getBoundingClientRect = function () {
+    return {
+      x: 0, y: 0, top: 0, left: 0, right: 100, bottom: 20, width: 100, height: 20,
+      toJSON: () => ({}),
+    } as DOMRect;
+  };
+  return () => {
+    Element.prototype.getBoundingClientRect = original;
+  };
+}
+
+describe('control page actions', () => {
+  test('snapshot assigns refs and a new snapshot invalidates the old ones', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = `
+        <h1>Title</h1>
+        <input id="q" placeholder="query" />
+        <button>Go</button>
+        <a href="/next">Next</a>`;
+      const first = snapshotPage({});
+      expect(first.refs.length).toBe(3);
+      expect(first.outline).toContain('heading "Title"');
+      expect(first.outline).toContain('button "Go" ref=');
+      expect(first.ref_count).toBe(3);
+
+      const buttonRef = first.refs.find((r) => r.tag === 'button')!.ref;
+      expect(document.querySelector(`[data-tomoshi-ref="${buttonRef}"]`)?.textContent).toBe('Go');
+
+      const second = snapshotPage({});
+      // Old refs are wiped before the new generation is handed out, so a stale
+      // ref can never silently resolve to a different element.
+      expect(document.querySelector(`[data-tomoshi-ref="${buttonRef}"]`)).toBeNull();
+      expect(second.refs.every((r) => r.ref !== buttonRef)).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  test('a stale ref is a clear error, never a silent click', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = '<button>Go</button>';
+      const snap = snapshotPage({});
+      const ref = snap.refs[0]!.ref;
+      document.body.innerHTML = '<button>Different</button>';
+      const out = clickTarget({ ref });
+      expect(out.ok).toBe(false);
+      expect(out.error).toContain('expired, take a new snapshot');
+    } finally {
+      restore();
+    }
+  });
+
+  test('navigation removes refs because the DOM that carried them is gone', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = '<button>Go</button>';
+      const ref = snapshotPage({}).refs[0]!.ref;
+      // A navigation replaces the document body; the attribute goes with it.
+      document.body.innerHTML = '<h1>Next page</h1>';
+      expect(document.querySelector(`[data-tomoshi-ref="${ref}"]`)).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  test('fill sets the value and fires input/change', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = '<input id="q" />';
+      let inputs = 0;
+      let changes = 0;
+      const input = document.getElementById('q') as HTMLInputElement;
+      input.addEventListener('input', () => inputs++);
+      input.addEventListener('change', () => changes++);
+      const ref = snapshotPage({}).refs[0]!.ref;
+      const out = fillTarget({ ref }, 'hello');
+      expect(out.ok).toBe(true);
+      expect(input.value).toBe('hello');
+      expect(inputs).toBe(1);
+      expect(changes).toBe(1);
+    } finally {
+      restore();
+    }
+  });
+
+  test('targetAttrs exposes the fields isCredentialField needs', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = '<input id="pass" type="password" autocomplete="current-password" />';
+      const ref = snapshotPage({}).refs[0]!.ref;
+      const attrs = targetAttrs({ ref });
+      expect(attrs.type).toBe('password');
+      expect(attrs.autocomplete).toBe('current-password');
+      expect(attrs.missing).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test('text reads the page or one element', () => {
+    document.body.innerHTML = '<p id="a">first</p><p>second</p>';
+    expect(readText().text).toContain('second');
+    expect(readText('#a').text).toBe('first');
+    expect(readText('#missing').ok).toBe(false);
+  });
+});
+
+describe('handoff card', () => {
+  test('renders in an open shadow root and withdraws on request', () => {
+    handoffCard({ handoffId: 'hof_1', message: 'Please sign in', origin: 'https://example.com', timeoutMs: 0 });
+    const host = document.querySelector('tomoshi-handoff') as HTMLElement & { shadowRoot: ShadowRoot | null };
+    expect(host).toBeTruthy();
+    expect(host.shadowRoot).toBeTruthy();
+    const text = host.shadowRoot!.textContent || '';
+    expect(text).toContain('Your turn');
+    expect(text).toContain('Please sign in');
+    expect(text).toContain('https://example.com');
+    expect(text).toContain('Continue');
+    expect(text).toContain('Take back tab');
+
+    // A page-synthesised click is not the human: the card must stay.
+    const cont = [...host.shadowRoot!.querySelectorAll('button')].find((b) => b.textContent === 'Continue')!;
+    cont.click();
+    expect(document.querySelector('tomoshi-handoff')).toBeTruthy();
+
+    removeHandoffCard('hof_1');
+    expect(document.querySelector('tomoshi-handoff')).toBeNull();
+  });
+
+  test('a second handoff replaces the first card', () => {
+    handoffCard({ handoffId: 'hof_a', message: 'first', origin: 'https://a.test', timeoutMs: 0 });
+    handoffCard({ handoffId: 'hof_b', message: 'second', origin: 'https://b.test', timeoutMs: 0 });
+    const hosts = document.querySelectorAll('tomoshi-handoff');
+    expect(hosts.length).toBe(1);
+    expect(hosts[0]!.getAttribute('data-tomoshi-handoff')).toBe('hof_b');
   });
 });

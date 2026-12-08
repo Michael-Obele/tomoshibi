@@ -27,7 +27,9 @@ repo (D29). Two consequences:
 TypeScript, and the popup is Svelte 5. D20 (zero-build) is superseded by D34.
 
 - `entrypoints/background/index.ts` — the service worker and the protocol.
-- `entrypoints/popup/{index.html,main.ts,App.svelte}` — the only UI.
+- `entrypoints/{popup,onboarding,options,sidepanel}/` — the Svelte 5 UI surfaces
+  (side panel is Chrome only).
+- `utils/bridge.svelte.ts` and `styles/theme.css` — the shared rune state and theme.
 - `utils/protocol.ts` — the wire constants and types, pinned against
   `packages/api/internal/bridge/protocol.go`.
 - `utils/guard.ts` — the pure refusals (credential field, origin drift, stop
@@ -62,7 +64,7 @@ relaxing the rule.
 | Path | What it is |
 | ---- | ---------- |
 | `entrypoints/background/index.ts` | Service worker: socket, handshake, popup API, both IO layers, tab pinning, the named built-ins |
-| `entrypoints/popup/App.svelte` | The only UI: state dot, pairing code, pause, allowlist summary, last run, port, forget |
+| `entrypoints/popup/App.svelte` | The popup: state dot, pairing code, pause, allowlist summary, last run, port, forget, session count, links to setup/settings |
 | `utils/protocol.ts` | Protocol constant, default port, challenge markers, wire types |
 | `utils/guard.ts` | Pure refusals: credential field, origin drift, stop reason, host matching |
 | `utils/page.ts` | Functions injected into a tab (readPage, click, type, press, settle, scroll_collect, page_tree, motion) |
@@ -140,11 +142,19 @@ not guessed.
 
 - Frames: `hello` → `challenge` → `auth` → `status`; `pair` → `pair.ok`;
   `pair.required`; `fetch` → `fetch.result`; `cancel`, `ping`/`pong`, `error`.
+  The control lane is additive and feature-negotiated (`features: ["control"]`),
+  still protocol 1: `control.open/opened`, `control.cdp`, `control.act`,
+  `control.result`, `control.event`, `control.handoff`, `handoff.complete`,
+  `page.status`, `control.close/closed`.
 - `hello` never carries the token. That is the whole of D19; do not "simplify" it.
 - Action types the server may send: `wait_selector`, `wait_ms`,
   `wait_for_function`, `scroll_to_bottom`, `scroll_by`, `scroll_down`, `click`,
   `type`, `press`, `navigate`, `evaluate`. The scripting layer refuses the last
   two with a readable reason; turbo runs them.
+- Control actions are a second, closed vocabulary: `snapshot`, `click`, `fill`,
+  `type`, `press`, `scroll`, `wait`, `text`, `screenshot`, `network.start/stop`,
+  `console.start/stop`, `dialog`, `upload`, `emulate`. No caller JS. `fill` and
+  `type` refuse credential fields; `handoff` is how the agent asks instead.
 - The server needs `final_url`, `title`, `text`, `html`, `html_truncated`,
   `http_status`, `screenshot_b64`, `status`, `markers`, `actions_run`, `ms`.
 - Failure codes an agent branches on: `bridge-offline`, `bridge-unpaired`,
@@ -159,6 +169,8 @@ not guessed.
 | A permission | both manifests, the permission assertion in E2E-A, and the README's "will not do" list |
 | A read cap or frame size | `entrypoints/background/index.ts` constants and `MaxMessageBytes`/`readPageExpression` on the server side |
 | A popup state | `entrypoints/popup/App.svelte` render, `badge()` calls, and the state list in `docs/product.md` |
+| A control action | `utils/page.ts` (or a fixed CDP call), the Go `control.actionNames`, `packages/mcp/src/tools/control.ts`, and one check in E2E-B |
+| A control setting in the options page | `utils/protocol.ts` `ControlSettings`, the options page, and whatever background code reads it (today: nothing, and the page says so) |
 | Anything user-visible | the README's install and security sections |
 
 ## Gotchas that cost an hour

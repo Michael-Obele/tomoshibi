@@ -33,21 +33,34 @@ import {
   type FieldAttrs,
 } from '../../utils/guard';
 import {
+  clickTarget,
   clickBySelector,
+  fillTarget,
+  handoffCard,
+  pageInfo,
   pageMotion,
   pageTreeDom,
   pressKey,
   readFieldAttrs,
   readPage,
+  readText,
+  removeHandoffCard,
   scrollAndCollect,
+  scrollPage,
   settlePage,
+  snapshotPage,
+  targetAttrs,
   typeIntoSelector,
+  typeTarget,
+  waitPage,
 } from '../../utils/page';
 
 // Named built-ins this build understands. Advertised in `hello` so a server can
 // refuse to ask for something the extension does not have, instead of treating
-// the omission as a successful empty result.
-const FEATURES = ['settle', 'scroll_collect', 'page_tree', 'motion'];
+// the omission as a successful empty result. `control` is the session lane:
+// scripting actions work everywhere, and the CDP-only frames report their own
+// refusal on a browser without `debugger`.
+const FEATURES = ['settle', 'scroll_collect', 'page_tree', 'motion', 'control'];
 
 // Page read caps. The server's frame limit has to hold HTML, text, tree and the
 // image at once, so one place decides how much of a page comes back.
@@ -72,6 +85,9 @@ let paired = false;
 // so a squatter on the port gets neither the token nor a browser it can drive.
 let verified = false;
 let lastError = '';
+// Last ten errors, newest first. Ephemeral by design: a worker restart empties
+// it, which is right for a "what happened just now" diagnostics list.
+const recentErrors: string[] = [];
 let connected = false;
 let allowed: string[] = [];
 let lastRun: BridgeState['lastRun'] = null;
@@ -79,6 +95,40 @@ let lastRun: BridgeState['lastRun'] = null;
 const tabsByOrigin = new Map<string, number>(); // origin -> tabId (one pinned tab per origin)
 const cancelled = new Set<string>(); // fetch ids the server cancelled
 let queue: Promise<void> = Promise.resolve(); // serializes runs (v1: one at a time)
+// Control tabs are keyed by tab id, never one global tab: the server owns one
+// session per tab and unrelated sessions must not serialize behind each other.
+// MV3 can sleep this worker at any moment, so the map is mirrored to
+// storage.session and rehydrated before every control frame.
+interface ControlTab {
+  attached: boolean;
+  waiting: boolean; // a handoff tab belongs to the human until it resolves
+  origin: string;
+  // handoffId is the card currently pending on this tab, if any.
+  handoffId?: string;
+  // CDP domains enabled on this tab. Persisted because an MV3 worker wake
+  // loses them, and only an enabled domain's events are forwarded.
+  domains?: string[];
+}
+
+// One frame cap, matching MaxMessageBytes on the Go side. A screenshot over it
+// is refused with a readable error instead of killing the socket.
+const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+// A full-page capture of an endless feed is a memory bomb; clip it and say so.
+const MAX_SHOT_HEIGHT = 20000;
+// Events worth forwarding: metadata for the server's buffers and dialog state,
+// never response bodies (those are fetched by the Go worker, ADR 0001).
+const FORWARDED_EVENTS = new Set([
+  'Network.requestWillBeSent',
+  'Network.responseReceived',
+  'Network.loadingFinished',
+  'Network.loadingFailed',
+  'Runtime.consoleAPICalled',
+  'Runtime.exceptionThrown',
+  'Page.javascriptDialogOpening',
+  'Page.javascriptDialogClosed',
+]);
+const controlTabs = new Map<number, ControlTab>();
+let controlTabsLoaded: Promise<void> | null = null;
 
 export default defineBackground(() => {
   // ------------------------------------------------------------- connection
@@ -90,6 +140,14 @@ export default defineBackground(() => {
     } catch {
       /* badge is cosmetic; never let it break the bridge */
     }
+  }
+
+  // One place records a bridge error, so `lastError` and the diagnostics ring
+  // buffer can never drift apart.
+  function recordError(message: string) {
+    lastError = message;
+    recentErrors.unshift(message);
+    if (recentErrors.length > 10) recentErrors.length = 10;
   }
 
   function send(msg: Record<string, unknown>): boolean {
@@ -176,6 +234,12 @@ export default defineBackground(() => {
       verified = false;
       badge('off', '#b91c1c');
       broadcast();
+      // A control tab belongs to the server that opened it. That server is
+      // gone with this socket, so close the tabs it left behind (a handoff tab
+      // is the one exception: it waits for the human).
+      closeControlTabs().catch(() => {
+        /* best effort; a tab that cannot close is dropped from the map anyway */
+      });
       scheduleReconnect();
     };
 
@@ -212,6 +276,11 @@ export default defineBackground(() => {
     verified = false;
     paired = false;
     broadcast();
+    // Same ownership rule as onclose: the tabs went with the server we are
+    // leaving (a port change or an unpair), so release them here too.
+    closeControlTabs().catch(() => {
+      /* best effort */
+    });
     if (old) {
       try {
         old.close();
@@ -253,7 +322,7 @@ export default defineBackground(() => {
       // available before any key is shared.
       verified = false;
       paired = false;
-      lastError = `unverified server on port ${(await getSettings()).port}: it does not hold our pairing key. If Tomoshibi was reinstalled or its state deleted, pair again.`;
+      recordError(`unverified server on port ${(await getSettings()).port}: it does not hold our pairing key. If Tomoshibi was reinstalled or its state deleted, pair again.`);
       badge('err', '#b91c1c');
       broadcast();
       return;
@@ -283,7 +352,7 @@ export default defineBackground(() => {
           verified = false;
           paired = false;
           ownToken = '';
-          lastError = 'refused to pair: the process answering the port does not know the pairing code';
+          recordError('refused to pair: the process answering the port does not know the pairing code');
           badge('err', '#b91c1c');
           broadcast();
           if (ws)
@@ -316,7 +385,7 @@ export default defineBackground(() => {
         send({ type: 'pong' });
         break;
       case 'error':
-        lastError = msg.message || msg.code || 'bridge error';
+        recordError(String(msg.message || msg.code || 'bridge error'));
         badge('err', '#b91c1c');
         broadcast();
         break;
@@ -335,6 +404,21 @@ export default defineBackground(() => {
         break;
       case 'cancel':
         cancelled.add(String(msg.id));
+        break;
+      case 'control.open':
+        await onControlOpen(msg);
+        break;
+      case 'control.cdp':
+        await onControlCDP(msg);
+        break;
+      case 'control.act':
+        await onControlAct(msg);
+        break;
+      case 'control.handoff':
+        await onControlHandoff(msg);
+        break;
+      case 'control.close':
+        await onControlClose(msg);
         break;
       default:
         break;
@@ -358,16 +442,34 @@ export default defineBackground(() => {
 
   browser.runtime.onMessage.addListener((msg: any, _sender, reply) => {
     (async () => {
+      // The in-page card reports through here; it is the only sender of these.
+      if (msg?.action === 'handoff.complete' || msg?.action === 'handoff.timeout') {
+        reply(await onHandoffAnswer(msg));
+        return;
+      }
       switch (msg.kind) {
         case 'status': {
+          // Load control tabs first so the count is the worker's real state,
+          // not the empty map of a worker that just woke up.
+          await loadControlTabs();
           const { port } = await getSettings();
-          reply({ connected, paired, paused, lastError, port, allowed, lastRun } satisfies BridgeState);
+          reply({
+            connected,
+            paired,
+            paused,
+            lastError,
+            port,
+            allowed,
+            lastRun,
+            controlSessions: controlTabs.size,
+            recentErrors: [...recentErrors],
+          } satisfies BridgeState);
           break;
         }
         case 'pair': {
           lastPairCode = String(msg.code || '').trim(); // kept only until pair.ok verifies it
           const sent = send({ type: 'pair', code: lastPairCode, nonce: lastNonce });
-          if (!sent) lastError = 'not connected to Tomoshibi; the code was not sent';
+          if (!sent) recordError('not connected to Tomoshibi; the code was not sent');
           reply({ sent });
           break;
         }
@@ -383,6 +485,11 @@ export default defineBackground(() => {
           await browser.storage.local.remove(['token', 'serverKey']);
           restartSocket();
           reply({ forgotten: true });
+          break;
+        case 'clear-history':
+          await browser.storage.local.remove('history');
+          broadcast();
+          reply({ cleared: true });
           break;
         case 'pause':
           paused = !!msg.on;
@@ -404,7 +511,16 @@ export default defineBackground(() => {
 
   function broadcast() {
     browser.runtime
-      .sendMessage({ kind: 'state', connected, paired, paused, lastError, allowed, lastRun })
+      .sendMessage({
+        kind: 'state',
+        connected,
+        paired,
+        paused,
+        lastError,
+        allowed,
+        lastRun,
+        controlSessions: controlTabs.size,
+      })
       .catch(() => {
         /* no popup open */
       });
@@ -1062,10 +1178,673 @@ export default defineBackground(() => {
     }
   }
 
+  // ------------------------------------------------------------ control lane
+
+  // storage.session survives an MV3 worker sleep; the in-memory map is only
+  // the fast copy. Older browsers without it still work for the life of the
+  // worker, which is the best that can be done without a storage API.
+  async function controlStore(): Promise<any | null> {
+    try {
+      return (browser as any).storage?.session ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadControlTabs(): Promise<void> {
+    if (!controlTabsLoaded) {
+      controlTabsLoaded = (async () => {
+        try {
+          const store = await controlStore();
+          const raw = store ? (await store.get('controlTabs'))?.controlTabs : null;
+          if (Array.isArray(raw)) {
+            for (const entry of raw) {
+              const id = Number(entry?.[0]);
+              const st = entry?.[1] || {};
+              if (Number.isFinite(id)) {
+                controlTabs.set(id, {
+                  attached: !!st.attached,
+                  waiting: !!st.waiting,
+                  origin: String(st.origin || ''),
+                  handoffId: st.handoffId ? String(st.handoffId) : undefined,
+                  domains: Array.isArray(st.domains) ? st.domains.map(String) : [],
+                });
+              }
+            }
+          }
+        } catch {
+          /* an empty map is still a working lane */
+        }
+      })();
+    }
+    return controlTabsLoaded;
+  }
+
+  async function saveControlTabs(): Promise<void> {
+    try {
+      const store = await controlStore();
+      if (store) await store.set({ controlTabs: [...controlTabs.entries()] });
+    } catch {
+      /* best effort: the in-memory map is authoritative for this worker */
+    }
+  }
+
+  // Control run history, metadata only: origin, open/close and a timestamp. No
+  // URLs, titles or page text. Owned by the background (the single state owner),
+  // read and cleared by the side panel.
+  async function recordHistory(state: 'open' | 'close', origin: string): Promise<void> {
+    const stored = (await browser.storage.local.get('history')) as { history?: unknown };
+    const list = Array.isArray(stored.history) ? (stored.history as Record<string, unknown>[]) : [];
+    list.push({ origin, state, at: Date.now() });
+    await browser.storage.local.set({ history: list.slice(-50) });
+  }
+
+  async function dropControlTab(tabId: number): Promise<void> {
+    await loadControlTabs();
+    const st = controlTabs.get(tabId);
+    if (!st) return;
+    // A tab the human closed while a handoff was pending still has to answer
+    // the blocked call, or the agent waits out its whole timeout for nothing.
+    if (st.waiting && st.handoffId) {
+      send({ type: 'handoff.complete', handoff_id: st.handoffId, cancelled: true });
+    }
+    controlTabs.delete(tabId);
+    await saveControlTabs();
+    broadcast();
+  }
+
+  async function markControlDetached(tabId: number): Promise<void> {
+    await loadControlTabs();
+    const st = controlTabs.get(tabId);
+    if (!st || !st.attached) return;
+    st.attached = false;
+    await saveControlTabs();
+    broadcast();
+  }
+
+  // A control tab belongs to the server that opened it. When that socket dies
+  // the tab is orphaned, so close it. A handoff tab is the exception twice
+  // over: the card is withdrawn and the tab is left open for the human, who
+  // now owns it.
+  async function closeControlTabs(): Promise<void> {
+    await loadControlTabs();
+    const dbg = (browser as any).debugger;
+    let changed = false;
+    for (const [tabId, st] of [...controlTabs.entries()]) {
+      if (st.waiting) {
+        await inject(tabId, removeHandoffCard as (...a: any[]) => any, [st.handoffId || '']).catch(() => {});
+        // The agent is gone; release the debugger so the human keeps the tab
+        // without an infobar. The tab itself is never closed here.
+        if (st.attached && dbg?.detach) {
+          try {
+            await dbg.detach({ tabId });
+          } catch {
+            /* already detached */
+          }
+        }
+        controlTabs.delete(tabId);
+        changed = true;
+        continue;
+      }
+      if (st.attached && dbg?.detach) {
+        try {
+          await dbg.detach({ tabId });
+        } catch {
+          /* already detached */
+        }
+      }
+      try {
+        await browser.tabs.remove(tabId);
+      } catch {
+        /* already closed */
+      }
+      controlTabs.delete(tabId);
+      changed = true;
+    }
+    await saveControlTabs();
+    if (changed) broadcast();
+  }
+
+  // One background tab per control.open; the server owns what runs in it.
+  async function onControlOpen(msg: Record<string, any>) {
+    const id = String(msg.id || '');
+    let tabId: number | null = null;
+    try {
+      await loadControlTabs();
+      if (!verified || !paired) throw new Error('extension is not paired with this server');
+      const url = String(msg.url || 'about:blank');
+      const tab = await browser.tabs.create({ url, active: false });
+      if (tab.id == null) throw new Error('tab could not be created');
+      tabId = tab.id;
+      let origin = '';
+      try {
+        origin = new URL(tab.url || url).origin;
+      } catch {
+        origin = '';
+      }
+      controlTabs.set(tab.id, { attached: false, waiting: false, origin, domains: [] });
+      await saveControlTabs();
+      await recordHistory('open', origin);
+      broadcast();
+      // The API takes its first snapshot immediately after open, so the page
+      // has to be there before control.opened says it is ready.
+      await waitTabComplete(tab.id, 15000);
+      send({ type: 'control.opened', id, tab_id: tab.id, window_id: tab.windowId, url: tab.url || url });
+      pageStatus(tab.id, 'attached', 'session');
+    } catch (e) {
+      if (tabId != null) {
+        controlTabs.delete(tabId);
+        await saveControlTabs();
+        broadcast();
+        try {
+          await browser.tabs.remove(tabId);
+        } catch {
+          /* already gone */
+        }
+      }
+      send({ type: 'control.result', id, ok: false, error: String((e as any)?.message || e) });
+    }
+  }
+
+  // Attach once per tab and remember it. The debugger infobar is per tab, so a
+  // second attach is both an error and a visible flicker.
+  async function ensureAttached(tabId: number, st: ControlTab): Promise<any> {
+    const dbg = (browser as any).debugger;
+    if (!dbg || !dbg.attach) {
+      throw new Error('this action needs Chrome (this browser has no debugger API)');
+    }
+    if (st.attached) return dbg;
+    await dbg.attach({ tabId }, '1.3');
+    st.attached = true;
+    await saveControlTabs();
+    // Page carries dialog events, which block the tab whatever action caused
+    // them, so it is worth subscribing the moment a debugger is attached.
+    await dbg.sendCommand({ tabId }, 'Page.enable', {});
+    await setDomain(st, 'Page', true);
+    // The server re-subscribes its active captures after this: a re-attach
+    // loses Chrome's domain state, and only it knows what was active.
+    send({ type: 'control.event', tab_id: tabId, method: 'debugger.attached', params: {} });
+    return dbg;
+  }
+
+  async function setDomain(st: ControlTab, domain: string, on: boolean): Promise<void> {
+    const domains = new Set(st.domains || []);
+    if (on) domains.add(domain);
+    else domains.delete(domain);
+    st.domains = [...domains];
+    await saveControlTabs();
+  }
+
+  // Raw CDP, but only the trusted Go server can ask: there is no caller JS in
+  // this path, the same trust model as the turbo layer's evaluate action.
+  async function onControlCDP(msg: Record<string, any>) {
+    const id = String(msg.id || '');
+    const tabId = Number(msg.tab_id);
+    try {
+      await loadControlTabs();
+      const st = controlTabs.get(tabId);
+      if (!st) throw new Error(`tab ${tabId} is not an open control tab`);
+      const method = String(msg.method || '');
+      const dbg = await ensureAttached(tabId, st);
+      const result = await dbg.sendCommand({ tabId }, method, msg.params || {});
+      // Track subscriptions from the commands the server sends, so events
+      // after a worker wake are still forwarded for an already-enabled domain.
+      const domain = method.split('.')[0] || '';
+      if (method.endsWith('.enable')) await setDomain(st, domain, true);
+      else if (method.endsWith('.disable')) await setDomain(st, domain, false);
+      send({ type: 'control.result', id, ok: true, result });
+    } catch (e) {
+      send({ type: 'control.result', id, ok: false, error: String((e as any)?.message || e) });
+    }
+  }
+
+  // Events are metadata only. This listener never awaits a CDP call: the Go
+  // worker fetches bodies, which is ADR 0001's deadlock rule applied here.
+  async function forwardCDPEvent(tabId: number, method: string, params: unknown): Promise<void> {
+    await loadControlTabs();
+    const st = controlTabs.get(tabId);
+    if (!st) return;
+    if (!FORWARDED_EVENTS.has(method)) return;
+    const domain = method.split('.')[0] || '';
+    if (!(st.domains || []).includes(domain)) return;
+    send({ type: 'control.event', tab_id: tabId, method, params: (params as Record<string, unknown>) || {} });
+  }
+
+  function originOf(raw?: string): string {
+    try {
+      return raw ? new URL(raw).origin : '';
+    } catch {
+      return '';
+    }
+  }
+
+  // The extension's half of the in-page mirror. Best effort: the Go side owns
+  // the session state, this only tells it what the tab is showing.
+  function pageStatus(
+    tabId: number,
+    state: 'attached' | 'running' | 'waiting',
+    owner: 'session' | 'user',
+    extra: Record<string, unknown> = {},
+  ) {
+    send({ type: 'page.status', tab_id: tabId, state, owner, ...extra });
+  }
+
+  // The server records the tab's origin from every act result, so a navigation
+  // mid-session is followed rather than silently mislabelled.
+  function withOrigin(result: unknown, origin: string): unknown {
+    const base =
+      result && typeof result === 'object' && !Array.isArray(result)
+        ? (result as Record<string, unknown>)
+        : { value: result };
+    return origin ? { ...base, origin } : base;
+  }
+
+  // One named action in one tab. The vocabulary is closed: every branch below
+  // is a fixed function from utils/page.ts or a fixed CDP call, never caller JS.
+  async function onControlAct(msg: Record<string, any>) {
+    const id = String(msg.id || '');
+    const tabId = Number(msg.tab_id);
+    try {
+      await loadControlTabs();
+      const st = controlTabs.get(tabId);
+      if (!st) throw new Error(`tab ${tabId} is not an open control tab`);
+      // The human owns a waiting tab: the agent must not act underneath the card.
+      if (st.waiting) throw new Error(`tab ${tabId} is waiting for the human`);
+      let tab = await browser.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new Error(`tab ${tabId} is closed`);
+      // Never act mid-navigation: the old document is still the one injected
+      // into, and its refs are about to disappear.
+      if (tab.status === 'loading') {
+        await waitTabComplete(tabId, 15000);
+        tab = await browser.tabs.get(tabId).catch(() => null);
+        if (!tab) throw new Error(`tab ${tabId} is closed`);
+      }
+      // A consented tab is the gate; the allow-list only gates opening a
+      // session. Follow a navigation instead of refusing it, and keep the
+      // stored origin true so the server's record matches the tab.
+      const before = originOf(tab.url);
+      if (before && before !== st.origin) {
+        st.origin = before;
+        await saveControlTabs();
+      }
+      pageStatus(tabId, 'running', 'session');
+      const result = await runControlAction(tabId, st, msg);
+      const after = await browser.tabs.get(tabId).catch(() => null);
+      const origin = originOf(after?.url) || st.origin;
+      if (origin && origin !== st.origin) {
+        st.origin = origin;
+        await saveControlTabs();
+      }
+      send({ type: 'control.result', id, ok: true, result: withOrigin(result, origin) });
+      pageStatus(tabId, 'attached', 'session');
+    } catch (e) {
+      send({
+        type: 'control.result',
+        id,
+        ok: false,
+        code: 'refused',
+        error: String((e as any)?.message || e),
+      });
+    }
+  }
+
+  async function runControlAction(tabId: number, st: ControlTab, msg: Record<string, any>): Promise<unknown> {
+    const action = String(msg.action || '');
+    const target = {
+      ref: msg.ref ? String(msg.ref) : undefined,
+      selector: msg.selector ? String(msg.selector) : undefined,
+    };
+    const info = () => inject(tabId, pageInfo as (...a: any[]) => any, []) as Promise<{ url: string; title: string }>;
+    switch (action) {
+      case 'snapshot':
+        return inject(tabId, snapshotPage as (...a: any[]) => any, [{}]);
+      case 'click': {
+        const before = await info();
+        const out = (await inject(tabId, clickTarget as (...a: any[]) => any, [target])) as {
+          ok: boolean;
+          error?: string;
+        };
+        if (!out?.ok) throw new Error(out?.error || 'click refused');
+        return afterClick(tabId, before.url);
+      }
+      case 'fill':
+      case 'type': {
+        // Same red line as the fetch lane: the bridge drives pages, never
+        // accounts, so a password or one-time-code field is refused before any
+        // text is written.
+        const field = (await inject(tabId, targetAttrs as (...a: any[]) => any, [target])) as FieldAttrs & {
+          missing?: boolean;
+        };
+        if (field && !field.missing && isCredentialField(field)) {
+          throw new Error(
+            `refusing to type into a credential field${target.ref ? ` (${target.ref})` : target.selector ? ` (${target.selector})` : ''}: the bridge never enters passwords or codes`,
+          );
+        }
+        const out = (await inject(
+          tabId,
+          (action === 'fill' ? fillTarget : typeTarget) as (...a: any[]) => any,
+          [target, String(msg.text ?? '')],
+        )) as { ok: boolean; error?: string };
+        if (!out?.ok) throw new Error(out?.error || `${action} refused`);
+        return info();
+      }
+      case 'press':
+        await inject(tabId, pressKey as (...a: any[]) => any, [msg.key ? String(msg.key) : 'Enter']);
+        return info();
+      case 'scroll':
+        await inject(tabId, scrollPage as (...a: any[]) => any, [Number(msg.px) || 0]);
+        return info();
+      case 'wait': {
+        const waited = (await inject(tabId, waitPage as (...a: any[]) => any, [
+          {
+            selector: target.selector,
+            text: msg.text ? String(msg.text) : undefined,
+            ms: Number(msg.ms) || undefined,
+          },
+        ])) as { ok: boolean; reason: string };
+        if (!waited?.ok) throw new Error(waited?.reason || 'wait did not settle');
+        return info();
+      }
+      case 'text': {
+        const sel =
+          target.selector ||
+          (target.ref ? `[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]` : undefined);
+        const out = (await inject(tabId, readText as (...a: any[]) => any, sel ? [sel] : [])) as {
+          ok: boolean;
+          text?: string;
+          error?: string;
+        };
+        if (!out?.ok) throw new Error(out?.error || 'text refused');
+        return { text: out.text ?? '' };
+      }
+      case 'screenshot': {
+        const dbg = await ensureAttached(tabId, st);
+        const fullPage = !!msg.full_page;
+        const params: Record<string, unknown> = { format: 'png' };
+        let truncated = false;
+        if (fullPage) {
+          const metrics: any = await dbg.sendCommand({ tabId }, 'Page.getLayoutMetrics', {});
+          const size = metrics?.cssContentSize || metrics?.contentSize || {};
+          const height = Math.max(1, Math.ceil(Number(size.height) || 0));
+          const clipped = Math.min(height, MAX_SHOT_HEIGHT);
+          truncated = height > clipped;
+          params.captureBeyondViewport = true;
+          params.clip = {
+            x: 0,
+            y: 0,
+            width: Math.max(1, Math.ceil(Number(size.width) || 0)),
+            height: clipped,
+            scale: 1,
+          };
+        }
+        const shot: any = await dbg.sendCommand({ tabId }, 'Page.captureScreenshot', params);
+        const b64 = String(shot?.data || '');
+        if (!b64) throw new Error('screenshot came back empty');
+        if (b64.length + 4096 > MAX_FRAME_BYTES) {
+          throw new Error(
+            `screenshot is ${b64.length} base64 chars, over the 24 MiB frame cap; take a viewport shot or use a smaller window`,
+          );
+        }
+        return {
+          screenshot_b64: b64,
+          format: 'png',
+          full_page: fullPage,
+          ...(truncated ? { truncated: true } : {}),
+        };
+      }
+      case 'dialog': {
+        const dbg = await ensureAttached(tabId, st);
+        const accept = msg.accept === undefined ? true : !!msg.accept;
+        await dbg.sendCommand({ tabId }, 'Page.handleJavaScriptDialog', {
+          accept,
+          ...(msg.text ? { promptText: String(msg.text) } : {}),
+        });
+        return { accepted: accept };
+      }
+      case 'upload': {
+        const dbg = await ensureAttached(tabId, st);
+        const selector =
+          target.selector ||
+          (target.ref ? `[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]` : '');
+        if (!selector) throw new Error('upload needs a ref or selector');
+        const files = Array.isArray(msg.files) ? msg.files.map(String) : [];
+        if (files.length === 0) throw new Error('upload needs at least one file');
+        const doc: any = await dbg.sendCommand({ tabId }, 'DOM.getDocument', { depth: 0 });
+        const found: any = await dbg.sendCommand({ tabId }, 'DOM.querySelector', {
+          nodeId: doc?.root?.nodeId,
+          selector,
+        });
+        if (!found?.nodeId) throw new Error(`upload: no element for ${selector}`);
+        await dbg.sendCommand({ tabId }, 'DOM.setFileInputFiles', { nodeId: found.nodeId, files });
+        return { uploaded: files.length };
+      }
+      case 'emulate': {
+        const dbg = await ensureAttached(tabId, st);
+        const width = Number(msg.width) || 0;
+        const height = Number(msg.height) || 0;
+        const dsf = Number(msg.device_scale_factor) || 0;
+        const scheme = msg.color_scheme ? String(msg.color_scheme) : '';
+        if (!width && !height && !dsf && !scheme) {
+          await dbg.sendCommand({ tabId }, 'Emulation.clearDeviceMetricsOverride', {});
+          await dbg.sendCommand({ tabId }, 'Emulation.setEmulatedMedia', { features: [] });
+          return { emulated: false };
+        }
+        if (width && height) {
+          await dbg.sendCommand({ tabId }, 'Emulation.setDeviceMetricsOverride', {
+            width,
+            height,
+            deviceScaleFactor: dsf || 1,
+            mobile: false,
+          });
+        }
+        if (scheme) {
+          await dbg.sendCommand({ tabId }, 'Emulation.setEmulatedMedia', {
+            features: [{ name: 'prefers-color-scheme', value: scheme }],
+          });
+        }
+        return { emulated: true };
+      }
+      case 'network.start':
+      case 'network.stop':
+      case 'console.start':
+      case 'console.stop':
+        // Capture is server state: the Go lane owns the buffers and sends the
+        // CDP subscribe itself, so a direct enable here would bypass them.
+        throw new Error(`${action} is managed by the server capture, not the page`);
+      default:
+        throw new Error(`unknown action ${action}`);
+    }
+  }
+
+  // A click may start a navigation that finishes after the events return. If
+  // the URL changed, wait for the load so the result is the new page (and the
+  // old refs are already gone). A click that does not navigate returns after a
+  // short grace period.
+  async function afterClick(tabId: number, beforeURL: string): Promise<{ url: string; title: string }> {
+    const deadline = Date.now() + 5000;
+    let navigated = false;
+    while (Date.now() < deadline) {
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (!tab) break;
+      if (tab.url && tab.url !== beforeURL) navigated = true;
+      if (navigated && tab.status === 'complete') break;
+      if (!navigated && Date.now() > deadline - 4000) break;
+      await sleep(100);
+    }
+    return inject(tabId, pageInfo as (...a: any[]) => any, []) as Promise<{ url: string; title: string }>;
+  }
+
+  // Detach first (the debugger infobar is per tab), then close or release.
+  async function onControlClose(msg: Record<string, any>) {
+    const id = String(msg.id || '');
+    const tabId = Number(msg.tab_id);
+    await loadControlTabs();
+    const st = controlTabs.get(tabId);
+    // A close ends whatever card was up; the server's blocked call is resolved
+    // separately (the session is gone), but the page must not keep the card.
+    if (st?.waiting) {
+      await inject(tabId, removeHandoffCard as (...a: any[]) => any, [st.handoffId || '']).catch(() => {});
+    }
+    const dbg = (browser as any).debugger;
+    if (st?.attached && dbg?.detach) {
+      try {
+        await dbg.detach({ tabId });
+      } catch {
+        /* already detached */
+      }
+    }
+    controlTabs.delete(tabId);
+    await saveControlTabs();
+    if (!msg.release) {
+      try {
+        await browser.tabs.remove(tabId);
+      } catch {
+        /* already closed */
+      }
+    }
+    await recordHistory('close', st?.origin || '');
+    broadcast();
+    send({ type: 'control.closed', id, tab_id: tabId });
+  }
+
+  // Server -> extension: show the card and block the agent. control.result says
+  // the card is up; the human's answer arrives later as handoff.complete.
+  async function onControlHandoff(msg: Record<string, any>) {
+    const id = String(msg.id || '');
+    const tabId = Number(msg.tab_id);
+    const handoffId = String(msg.handoff_id || '');
+    let marked = false;
+    try {
+      await loadControlTabs();
+      const st = controlTabs.get(tabId);
+      if (!st) throw new Error(`tab ${tabId} is not an open control tab`);
+      if (st.waiting) throw new Error(`tab ${tabId} already has a handoff pending`);
+      const tab = await browser.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new Error(`tab ${tabId} is closed`);
+      st.waiting = true;
+      st.handoffId = handoffId;
+      marked = true;
+      await saveControlTabs();
+      broadcast();
+      // Bring the tab forward: a card in a tab nobody sees is not a handoff.
+      await browser.tabs.update(tabId, { active: true }).catch(() => {});
+      await inject(tabId, handoffCard as (...a: any[]) => any, [
+        {
+          handoffId,
+          message: String(msg.message || ''),
+          origin: originOf(tab.url) || st.origin,
+          timeoutMs: Number(msg.timeout_ms) || 0,
+        },
+      ]);
+      send({ type: 'control.result', id, ok: true });
+      pageStatus(tabId, 'waiting', 'session', {
+        handoff_id: handoffId,
+        message: String(msg.message || ''),
+      });
+      scheduleHandoffTimeout(tabId, handoffId, Number(msg.timeout_ms) || 0);
+    } catch (e) {
+      if (marked) {
+        const st = controlTabs.get(tabId);
+        if (st) {
+          st.waiting = false;
+          st.handoffId = undefined;
+          await saveControlTabs();
+          broadcast();
+        }
+      }
+      send({ type: 'control.result', id, ok: false, code: 'refused', error: String((e as any)?.message || e) });
+    }
+  }
+
+  // The card's answer. Continue keeps the tab with the agent; take back (or a
+  // navigation) releases the debugger and gives the tab to the human. A timeout
+  // only clears the card: the server's own wait produces the 408.
+  async function onHandoffAnswer(msg: Record<string, any>): Promise<{ ok: boolean }> {
+    await loadControlTabs();
+    const handoffId = String(msg.handoff_id || '');
+    let tabId = 0;
+    let st: ControlTab | undefined;
+    for (const [candidate, state] of controlTabs.entries()) {
+      if (state.handoffId && state.handoffId === handoffId) {
+        tabId = candidate;
+        st = state;
+        break;
+      }
+    }
+    if (!st) return { ok: false };
+    const cancelled = !!msg.cancelled;
+    st.waiting = false;
+    st.handoffId = undefined;
+    await saveControlTabs();
+    if (msg.action === 'handoff.complete') {
+      send({ type: 'handoff.complete', handoff_id: handoffId, ...(cancelled ? { cancelled: true } : {}) });
+    }
+    if (cancelled) {
+      const dbg = (browser as any).debugger;
+      if (st.attached && dbg?.detach) {
+        try {
+          await dbg.detach({ tabId });
+        } catch {
+          /* already detached */
+        }
+        st.attached = false;
+        await saveControlTabs();
+      }
+      await browser.tabs.update(tabId, { active: true }).catch(() => {});
+    }
+    await inject(tabId, removeHandoffCard as (...a: any[]) => any, [handoffId]).catch(() => {});
+    broadcast();
+    pageStatus(tabId, 'attached', cancelled ? 'user' : 'session');
+    return { ok: true };
+  }
+
+  // Withdraw the card and the waiting flag when the server's wait ends, even
+  // if the page navigated and the card's own timer died with the document.
+  function scheduleHandoffTimeout(tabId: number, handoffId: string, timeoutMs: number) {
+    if (timeoutMs <= 0) return;
+    setTimeout(() => {
+      loadControlTabs()
+        .then(async () => {
+          const cur = controlTabs.get(tabId);
+          if (!cur || cur.handoffId !== handoffId) return;
+          cur.waiting = false;
+          cur.handoffId = undefined;
+          await saveControlTabs();
+          broadcast();
+          await inject(tabId, removeHandoffCard as (...a: any[]) => any, [handoffId]).catch(() => {});
+        })
+        .catch(() => {});
+    }, timeoutMs + 500);
+  }
+
   // ---------------------------------------------------------------- lifecycle
 
   browser.runtime.onStartup.addListener(() => connect());
-  browser.runtime.onInstalled.addListener(() => connect());
+  browser.runtime.onInstalled.addListener((details: any) => {
+    connect();
+    // Open onboarding once, on a fresh install — never on an update or a
+    // browser-triggered reload.
+    if (details?.reason === 'install') {
+      browser.tabs.create({ url: browser.runtime.getURL('/onboarding.html') }).catch(() => {
+        /* a courtesy tab; never let it break startup */
+      });
+    }
+  });
+  // Attach can be lost without the tab going away (Chrome detaches on some
+  // navigations, and the infobar has a Cancel). Keep the tab owned: only the
+  // attachment is gone, and the next CDP frame re-attaches.
+  (browser as any).debugger?.onDetach?.addListener((source: any) => {
+    if (source?.tabId != null) markControlDetached(Number(source.tabId)).catch(() => {});
+  });
+  // Forward only the event families a control session subscribed to. The
+  // listener itself never calls sendCommand: bodies are the Go worker's job.
+  (browser as any).debugger?.onEvent?.addListener((source: any, method: string, params: unknown) => {
+    if (source?.tabId == null) return;
+    forwardCDPEvent(Number(source.tabId), String(method), params).catch(() => {});
+  });
+  browser.tabs.onRemoved.addListener((tabId: number) => {
+    dropControlTab(tabId).catch(() => {});
+  });
   browser.storage.onChanged.addListener((changes: any, area: string) => {
     if (area !== 'local') return;
     if (changes.paused) paused = !!changes.paused.newValue;

@@ -11,11 +11,11 @@
 // debug toggle, no CDP port the extension depends on, and no manual steps.
 
 import { spawn } from 'bun';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   resetRunDir, buildBinaries, startFixtureSite, startAPI, writePack, installPack,
-  scrape, readState, RUN_DIR, STATE_DIR, SITE_PORT, CDP_PORT, API_PORT, check,
+  scrape, apiPost, readState, RUN_DIR, STATE_DIR, SITE_PORT, CDP_PORT, API_PORT, API_KEY, check,
   assertAllPassed,
 } from './harness';
 import { CDP, resolveChrome, extensionIdFromPath, waitFor } from './cdp';
@@ -24,6 +24,14 @@ import { ensureExtensionBuild } from './harness';
 const EXT_DIR = ensureExtensionBuild('chrome-mv3');
 
 const CHROME_BIN = resolveChrome();
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// controlGet reads one control endpoint the way an agent client would.
+async function controlGet(path: string): Promise<any> {
+  const res = await fetch(`http://127.0.0.1:${API_PORT}${path}`, { headers: { 'x-api-key': API_KEY } });
+  return res.json();
+}
 
 // -------------------------------------------------------------------- main
 
@@ -104,6 +112,47 @@ try {
     }
   }
   check('bridge extension loaded in Chrome', !!extIdReal, extIdReal);
+
+  // 2b. The M3 product surfaces render, opened directly the way a person
+  //     reaches them. Neither needs pairing to appear.
+  const onboarding = await cdp.send('Target.createTarget', {
+    url: `chrome-extension://${extIdReal}/onboarding.html`,
+  });
+  const onboardingSession = await cdp.attach(onboarding.targetId);
+  await cdp.send('Page.enable', {}, onboardingSession);
+  await waitFor(
+    () => cdp!.eval(onboardingSession, `!!document.getElementById('connectChip')`).catch(() => false),
+    15000,
+    'onboarding module script to render',
+  );
+  const onboardingTitle = await cdp.eval(onboardingSession, `document.querySelector('h1')?.textContent || ''`);
+  const chipText = await cdp.eval(onboardingSession, `document.getElementById('connectChip')?.textContent || ''`);
+  check(
+    'onboarding renders its title and a Connected/Not-connected chip',
+    String(onboardingTitle).includes('Tomoshibi') && /Connected|Not connected/.test(String(chipText)),
+    JSON.stringify({ title: onboardingTitle, chip: chipText }),
+  );
+  await cdp.send('Target.closeTarget', { targetId: onboarding.targetId });
+
+  const options = await cdp.send('Target.createTarget', {
+    url: `chrome-extension://${extIdReal}/options.html`,
+  });
+  const optionsSession = await cdp.attach(options.targetId);
+  await cdp.send('Page.enable', {}, optionsSession);
+  await waitFor(
+    () => cdp!.eval(optionsSession, `!!document.getElementById('openWindow')`).catch(() => false),
+    15000,
+    'options module script to render',
+  );
+  check(
+    'options renders a setting control',
+    await cdp.eval(
+      optionsSession,
+      `!!document.getElementById('openWindow') && document.getElementById('openWindow').tagName === 'SELECT'`,
+    ),
+    'openWindow select',
+  );
+  await cdp.send('Target.closeTarget', { targetId: options.targetId });
 
   // 3. Pair through the real popup UI.
   const code = readState().code;
@@ -217,6 +266,320 @@ try {
   check('audit log recorded the bridged fetches',
     audit.length >= 3 && audit.some((e) => e.lane === 'borrow' && e.recipe === 'e2e-turbo'),
     JSON.stringify(audit.slice(-3)));
+
+  // 11. Control session through the real extension: the API opens a tab,
+  //     snapshots it, fills, clicks, reads, navigates, refuses a stale ref and
+  //     closes. This is the M1a browser proof; no Go test stands in for it.
+  const allow = await apiPost('/v1/bridge/allow', { hosts: ['localhost'] });
+  check('control: fixture origin allowed', allow.status === 200, JSON.stringify(allow.json));
+
+  const opened = await apiPost('/v1/control/sessions', { url: `http://localhost:${SITE_PORT}/search` });
+  const sessionId = opened.json?.session?.id;
+  const firstSnap = opened.json?.snapshot;
+  check('control session opens with a snapshot',
+    opened.status === 200 && !!sessionId && Array.isArray(firstSnap?.refs) && firstSnap.refs.length > 0,
+    JSON.stringify(opened.json)?.slice(0, 400));
+
+  const inputRef = firstSnap?.refs?.find((r: any) => r.tag === 'input')?.ref;
+  const buttonRef = firstSnap?.refs?.find((r: any) => r.tag === 'button')?.ref;
+  const linkRef = firstSnap?.refs?.find((r: any) => r.tag === 'a')?.ref;
+  check('control snapshot named the form targets', !!inputRef && !!buttonRef && !!linkRef,
+    JSON.stringify(firstSnap?.refs));
+
+  const filled = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'fill', ref: inputRef, text: 'hello control' });
+  check('control fill ran in the real page', filled.status === 200 && filled.json?.ok === true, JSON.stringify(filled.json));
+
+  const waited = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'wait', selector: '#q', ms: 2000 });
+  check('control wait sees the selector', waited.status === 200 && waited.json?.ok === true, JSON.stringify(waited.json));
+
+  const clicked = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'click', ref: buttonRef });
+  check('control click ran in the real page', clicked.status === 200 && clicked.json?.ok === true, JSON.stringify(clicked.json));
+
+  const read = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'text' });
+  check('control text reads the click result back',
+    read.status === 200 && String(read.json?.result?.text || '').includes('Echo: hello control'),
+    JSON.stringify(read.json)?.slice(0, 300));
+
+  const navigated = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'click', ref: linkRef });
+  check('control click follows the link',
+    navigated.status === 200 && String(navigated.json?.result?.url || '').endsWith('/results'),
+    JSON.stringify(navigated.json));
+
+  // Before any new snapshot: navigation alone must invalidate the old refs.
+  const stale = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'click', ref: buttonRef });
+  check('a ref from before navigation is refused as stale',
+    stale.status === 400 && stale.json?.code === 'action-refused' && String(stale.json?.error || '').includes('expired'),
+    JSON.stringify(stale.json));
+
+  const afterNav = await (await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${sessionId}/snapshot`, {
+    headers: { 'x-api-key': API_KEY },
+  })).json();
+  const oldRefsLeft = (afterNav?.snapshot?.refs || []).some((r: any) => r.ref === buttonRef);
+  check('control snapshot after navigation no longer carries the old refs', !oldRefsLeft,
+    JSON.stringify(afterNav?.snapshot?.refs));
+
+  const closed = await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${sessionId}`, {
+    method: 'DELETE',
+    headers: { 'x-api-key': API_KEY },
+  });
+  check('control session closes', closed.status === 204, `status ${closed.status}`);
+
+  const { targetInfos: afterClose } = await cdp.send('Target.getTargets');
+  check('control tab is gone with the session',
+    !afterClose.some((t: any) => String(t.url) === `http://localhost:${SITE_PORT}/results`),
+    JSON.stringify(afterClose.filter((t: any) => String(t.url).includes(`localhost:${SITE_PORT}`))));
+
+  // 12. The credential red line holds in the control lane too: a password
+  //     field is refused before any text reaches the page.
+  const loginOpen = await apiPost('/v1/control/sessions', { url: `http://localhost:${SITE_PORT}/login` });
+  const loginId = loginOpen.json?.session?.id;
+  const passRef = loginOpen.json?.snapshot?.refs?.find((r: any) =>
+    String(r.name || '').toLowerCase().includes('password'))?.ref;
+  const credential = await apiPost(`/v1/control/sessions/${loginId}/act`, {
+    action: 'fill', ref: passRef, text: 'hunter2',
+  });
+  check('control fill refuses a password field',
+    credential.status === 400 && credential.json?.code === 'action-refused' &&
+      String(credential.json?.error || '').toLowerCase().includes('credential'),
+    JSON.stringify({ passRef, response: credential.json }));
+  await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${loginId}`, {
+    method: 'DELETE',
+    headers: { 'x-api-key': API_KEY },
+  });
+
+  // 13. CDP powers in a control session: network + console capture, a full-page
+  //     screenshot, a dialog, a file upload and emulation. The Go half has its
+  //     own tests, but no Go test stands in for this browser proof.
+  const cdpOpen = await apiPost('/v1/control/sessions', { url: `http://localhost:${SITE_PORT}/control` });
+  const cdpId = cdpOpen.json?.session?.id;
+  check('control: CDP session opens', cdpOpen.status === 200 && !!cdpId,
+    JSON.stringify(cdpOpen.json)?.slice(0, 300));
+
+  const netStart = await apiPost(`/v1/control/sessions/${cdpId}/network`, { op: 'start' });
+  check('control network capture starts', netStart.status === 200 && netStart.json?.active === true,
+    JSON.stringify(netStart.json));
+  const conStart = await apiPost(`/v1/control/sessions/${cdpId}/console`, { op: 'start' });
+  check('control console capture starts', conStart.status === 200 && conStart.json?.active === true,
+    JSON.stringify(conStart.json));
+
+  const xhrClick = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'click', selector: '#xhr' });
+  check('control click ran the XHR trigger', xhrClick.status === 200 && xhrClick.json?.ok === true,
+    JSON.stringify(xhrClick.json));
+
+  // The body is fetched by the Go worker after loadingFinished, so poll.
+  let netBody: any = null;
+  for (let i = 0; i < 50 && !netBody; i++) {
+    const net = await controlGet(`/v1/control/sessions/${cdpId}/network`);
+    netBody = (net?.responses || []).find((r: any) => String(r.url).includes('/api/data'));
+    if (!netBody) await wait(100);
+  }
+  check('network capture recorded the XHR with its JSON body',
+    !!netBody && netBody.status === 200 && String(netBody.body).includes('"ok":true'),
+    JSON.stringify(netBody)?.slice(0, 300));
+
+  let conEntry: any = null;
+  for (let i = 0; i < 50 && !conEntry; i++) {
+    const con = await controlGet(`/v1/control/sessions/${cdpId}/console`);
+    conEntry = (con?.entries || []).find((e: any) => String(e.text).includes('fixture log'));
+    if (!conEntry) await wait(100);
+  }
+  check('console capture recorded the log line', !!conEntry, JSON.stringify(conEntry));
+
+  const shot = await apiPost(`/v1/control/sessions/${cdpId}/screenshot`, { full_page: true });
+  const shotB64 = String(shot.json?.screenshot_b64 || '');
+  const pngMagic = Buffer.from(shotB64.slice(0, 24), 'base64').subarray(0, 8);
+  check('full-page screenshot is a non-empty PNG',
+    shot.status === 200 && shot.json?.format === 'png' && shot.json?.full_page === true &&
+      shotB64.length > 1000 && pngMagic.equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+    JSON.stringify({ status: shot.status, b64: shotB64.length, error: shot.json?.error }));
+
+  const uploadPath = join(RUN_DIR, 'upload-fixture.txt');
+  writeFileSync(uploadPath, 'hello upload\n');
+  const uploaded = await apiPost(`/v1/control/sessions/${cdpId}/act`, {
+    action: 'upload', selector: '#file', files: [uploadPath],
+  });
+  check('control upload set the file input', uploaded.status === 200 && uploaded.json?.ok === true,
+    JSON.stringify(uploaded.json));
+  const uploadText = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'text', selector: '#results' });
+  check('the page saw the uploaded file',
+    String(uploadText.json?.result?.text || '').includes('upload-fixture.txt'),
+    JSON.stringify(uploadText.json)?.slice(0, 300));
+
+  // Click Confirm without awaiting: the page's confirm() blocks the tab until
+  // the dialog action answers it.
+  const confirmClick = apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'click', selector: '#confirm' });
+  let waiting = '';
+  for (let i = 0; i < 50; i++) {
+    const one = await controlGet(`/v1/control/sessions/${cdpId}`);
+    waiting = one?.session?.state || '';
+    if (waiting === 'waiting') break;
+    await wait(100);
+  }
+  check('an open dialog puts the session in waiting', waiting === 'waiting', waiting);
+  const accepted = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'dialog', accept: true });
+  check('control accepts the confirm dialog', accepted.status === 200 && accepted.json?.ok === true,
+    JSON.stringify(accepted.json));
+  const clickDone = await confirmClick;
+  check('the blocked click completes once the dialog is answered', clickDone.status === 200,
+    JSON.stringify(clickDone.json));
+  const confirmText = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'text', selector: '#results' });
+  check('confirm returned true to the page',
+    String(confirmText.json?.result?.text || '').includes('Confirm: true'),
+    JSON.stringify(confirmText.json)?.slice(0, 300));
+
+  const emulated = await apiPost(`/v1/control/sessions/${cdpId}/act`, {
+    action: 'emulate', width: 800, height: 600, color_scheme: 'dark', device_scale_factor: 1,
+  });
+  check('control emulate applied', emulated.status === 200 && emulated.json?.ok === true,
+    JSON.stringify(emulated.json));
+  const emulatedReset = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'emulate' });
+  check('control emulate reset', emulatedReset.status === 200 && emulatedReset.json?.ok === true,
+    JSON.stringify(emulatedReset.json));
+
+  const netStop = await apiPost(`/v1/control/sessions/${cdpId}/network`, { op: 'stop' });
+  check('control network capture stops', netStop.status === 200 && netStop.json?.active === false,
+    JSON.stringify(netStop.json));
+  const conStop = await apiPost(`/v1/control/sessions/${cdpId}/console`, { op: 'stop' });
+  check('control console capture stops', conStop.status === 200 && conStop.json?.active === false,
+    JSON.stringify(conStop.json));
+
+  // 14. Origin drift: the allow-list gated opening the session, and the tab is
+  //     consented, so a cross-origin navigation is followed and recorded
+  //     instead of refused. 127.0.0.1 and localhost are different origins.
+  const drifted = `http://127.0.0.1:${SITE_PORT}`;
+  const crossed = await apiPost(`/v1/control/sessions/${cdpId}/act`, { action: 'click', selector: '#cross' });
+  check('control follows a cross-origin navigation and reports the new origin',
+    crossed.status === 200 && crossed.json?.result?.origin === drifted,
+    JSON.stringify(crossed.json)?.slice(0, 300));
+  const crossedSession = await controlGet(`/v1/control/sessions/${cdpId}`);
+  check('the session records the drifted origin',
+    crossedSession?.session?.origin === drifted,
+    JSON.stringify(crossedSession?.session));
+
+  await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${cdpId}`, {
+    method: 'DELETE',
+    headers: { 'x-api-key': API_KEY },
+  });
+
+  // 15. Human handoff (M3a): the card appears in the real page, the blocking
+  //     HTTP call resolves when Continue is clicked with trusted input, and a
+  //     session closed while waiting answers handoff-cancelled. The card lives
+  //     in an open shadow root on purpose, so this side can reach it; the
+  //     isTrusted guard is what stops the page from answering for the human.
+  const pageTarget = async (needle: string) => {
+    const { targetInfos } = await cdp!.send('Target.getTargets');
+    return targetInfos.find((t: any) => t.type === 'page' && String(t.url).includes(needle));
+  };
+  const cardText = async (session: string) =>
+    String(
+      await cdp!.eval(
+        session,
+        `(() => { const h = document.querySelector('tomoshi-handoff'); return h && h.shadowRoot ? h.shadowRoot.textContent : ''; })()`,
+      ),
+    );
+  const waitCard = async (session: string, needle: string): Promise<string> => {
+    let text = '';
+    for (let i = 0; i < 100; i++) {
+      text = await cardText(session).catch(() => '');
+      if (text.includes(needle)) return text;
+      await wait(100);
+    }
+    return text;
+  };
+
+  const handoffURL = `http://localhost:${SITE_PORT}/control?h=1`;
+  const hOpen = await apiPost('/v1/control/sessions', { url: handoffURL });
+  const hId = hOpen.json?.session?.id;
+  check('control: handoff session opens', hOpen.status === 200 && !!hId,
+    JSON.stringify(hOpen.json)?.slice(0, 300));
+
+  const hCall = apiPost(`/v1/control/sessions/${hId}/handoff`, {
+    message: 'Please sign in to the fixture', timeout_ms: 30000,
+  });
+  let hTarget: any = null;
+  for (let i = 0; i < 100 && !hTarget; i++) {
+    hTarget = await pageTarget('h=1');
+    if (!hTarget) await wait(100);
+  }
+  const hSession = hTarget ? await cdp.attach(hTarget.targetId) : '';
+  if (hSession) await cdp.send('Page.enable', {}, hSession);
+  const card = await waitCard(hSession, 'Your turn');
+  check('handoff card appears in the page',
+    card.includes('Your turn') && card.includes('Please sign in to the fixture') &&
+      card.includes('Continue') && card.includes('Take back tab'),
+    card.slice(0, 200));
+
+  const rectRaw = await cdp.eval(hSession,
+    `(() => {
+      const h = document.querySelector('tomoshi-handoff');
+      const root = h && h.shadowRoot;
+      const b = root && [...root.querySelectorAll('button')].find((x) => (x.textContent || '') === 'Continue');
+      if (!b) return '';
+      const r = b.getBoundingClientRect();
+      return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+    })()`);
+  check('handoff Continue is reachable from the page side', !!rectRaw, String(rectRaw));
+  if (rectRaw) {
+    const { x, y } = JSON.parse(rectRaw);
+    // Focus the button the way a person tabbing to it would. The card never
+    // steals focus itself; this is the E2E doing it explicitly.
+    await cdp.eval(hSession,
+      `(() => {
+        const h = document.querySelector('tomoshi-handoff');
+        const b = h && h.shadowRoot && [...h.shadowRoot.querySelectorAll('button')].find((x) => (x.textContent || '') === 'Continue');
+        if (b) b.focus();
+        return !!b;
+      })()`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, hSession);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, hSession);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, hSession);
+    // A mouse event is hit-tested against the last composited frame, which can
+    // lag a just-injected shadow card. If the click missed, activate the
+    // focused button by keyboard: a trusted click either way, no flake.
+    await wait(200);
+    if (await cdp.eval(hSession, `!!document.querySelector('tomoshi-handoff')`)) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' }, hSession);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, hSession);
+    }
+  }
+
+  const hDone = await hCall;
+  check('the blocking handoff call resolves after Continue',
+    hDone.status === 200 && hDone.json?.resolved === true && !hDone.json?.cancelled,
+    JSON.stringify(hDone.json));
+  check('the card is withdrawn after Continue', !(await cardText(hSession)).includes('Your turn'),
+    String(await cardText(hSession)).slice(0, 120));
+
+  await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${hId}`, {
+    method: 'DELETE',
+    headers: { 'x-api-key': API_KEY },
+  });
+
+  // The second case: the session goes away while the human is still deciding.
+  const h2URL = `http://localhost:${SITE_PORT}/control?h=2`;
+  const h2Open = await apiPost('/v1/control/sessions', { url: h2URL });
+  const h2Id = h2Open.json?.session?.id;
+  const h2Call = apiPost(`/v1/control/sessions/${h2Id}/handoff`, {
+    message: 'Second handoff', timeout_ms: 30000,
+  });
+  let h2Target: any = null;
+  for (let i = 0; i < 100 && !h2Target; i++) {
+    h2Target = await pageTarget('h=2');
+    if (!h2Target) await wait(100);
+  }
+  const h2Session = h2Target ? await cdp.attach(h2Target.targetId) : '';
+  if (h2Session) await cdp.send('Page.enable', {}, h2Session);
+  const card2 = await waitCard(h2Session, 'Second handoff');
+  check('the second handoff card appears', card2.includes('Your turn'), card2.slice(0, 200));
+
+  await fetch(`http://127.0.0.1:${API_PORT}/v1/control/sessions/${h2Id}`, {
+    method: 'DELETE',
+    headers: { 'x-api-key': API_KEY },
+  });
+  const h2Done = await h2Call;
+  check('closing the session while waiting answers handoff-cancelled',
+    h2Done.status === 409 && h2Done.json?.code === 'handoff-cancelled',
+    JSON.stringify(h2Done.json));
 } finally {
   cdp?.close();
   chrome.kill();

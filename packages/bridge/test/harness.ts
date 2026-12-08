@@ -68,6 +68,32 @@ export const fixtureHTML = {
 </body></html>`,
   challenge: `<!doctype html><html><head><title>Just a moment...</title></head>
 <body><h1>Verifying you are human</h1><p>Enable JavaScript and cookies to continue</p></body></html>`,
+  // M2 CDP powers: one page that makes an XHR, logs, opens confirm() and has a
+  // file input, so the capture/screenshot/dialog/upload block drives them all.
+  control: `<!doctype html><html><head><title>Fixture Control</title></head>
+<body>
+  <h1>Fixture Control</h1>
+  <button id="xhr">Load data</button>
+  <button id="confirm">Confirm</button>
+  <input id="file" type="file" />
+  <p><a id="cross" href="http://127.0.0.1:${SITE_PORT}/results">Cross origin</a></p>
+  <div id="results"></div>
+  <script>
+    document.getElementById('xhr').addEventListener('click', async () => {
+      const res = await fetch('/api/data');
+      const data = await res.json();
+      console.log('fixture log', data.ok);
+      document.getElementById('results').textContent = 'XHR: ' + data.ok;
+    });
+    document.getElementById('confirm').addEventListener('click', () => {
+      const ok = confirm('fixture confirm');
+      document.getElementById('results').textContent = 'Confirm: ' + ok;
+    });
+    document.getElementById('file').addEventListener('change', (e) => {
+      document.getElementById('results').textContent = 'File: ' + e.target.files[0].name;
+    });
+  </script>
+</body></html>`,
 };
 
 export function resetRunDir() {
@@ -85,11 +111,17 @@ export function startFixtureSite() {
     hostname: '127.0.0.1',
     fetch(req) {
       const url = new URL(req.url);
+      if (url.pathname === '/api/data') {
+        return new Response(JSON.stringify({ ok: true, note: 'fixture' }), {
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       let body = fixtureHTML.home;
       if (url.pathname === '/search') body = fixtureHTML.search;
       if (url.pathname === '/results') body = fixtureHTML.results;
       if (url.pathname === '/login') body = fixtureHTML.login;
       if (url.pathname === '/challenge') body = fixtureHTML.challenge;
+      if (url.pathname === '/control') body = fixtureHTML.control;
       return new Response(body, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     },
   });

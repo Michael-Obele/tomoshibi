@@ -22,12 +22,13 @@ If you only read one section, read [Your first fetch](#your-first-fetch).
 13. [Recipes: when you actually need one](#recipes-when-you-actually-need-one)
 14. [Search and research through your browser](#search-and-research-through-your-browser)
 15. [From an agent](#from-an-agent)
-16. [Security and privacy](#security-and-privacy)
-17. [Limits](#limits)
-18. [Troubleshooting](#troubleshooting)
-19. [Files, environment and commands](#files-environment-and-commands)
-20. [Uninstall](#uninstall)
-21. [FAQ](#faq)
+16. [Live browser control](#live-browser-control)
+17. [Security and privacy](#security-and-privacy)
+18. [Limits](#limits)
+19. [Troubleshooting](#troubleshooting)
+20. [Files, environment and commands](#files-environment-and-commands)
+21. [Uninstall](#uninstall)
+22. [FAQ](#faq)
 
 ---
 
@@ -140,8 +141,12 @@ which is what you want before handing the browser to someone else.
 | **Allowed origins** | The server's allowlist, read-only, first four with a `+n` count |
 | **Last run** | Origin, action count and duration of the most recent fetch |
 | **Tomoshibi port** + **Save port** | The API port, default `7431`. Change it if you run Tomoshibi elsewhere |
+| **Sessions tag** | How many control tabs the agent has open right now |
+| **Setup / Settings** | Open the onboarding page or the options page |
 | **Forget** | Drop the local token and reconnect. The way out of a bad pairing |
 | **Red line at the bottom** | The last error, in words |
+
+The other surfaces: **onboarding** opens on install and walks you through connecting an agent; **options** holds the behaviour settings, the port and diagnostics; the **side panel** (Chrome) shows the live run, a waiting card when the agent needs you, and a clearable history.
 
 ## The toolbar badge
 
@@ -429,6 +434,48 @@ The MCP exposes all of this as tool parameters:
 
 `settle` and `scroll_collect` accept `true` as shorthand for the defaults. Full
 tool reference: [packages/mcp/README.md](../../mcp/README.md).
+
+## Live browser control
+
+The fetch lane answers one request. The control lane keeps a tab open and lets an
+agent work in it: look, click, type, scroll, wait, screenshot, read network and
+console, answer a dialog, upload a file, resize the viewport. It is
+`tomoshi_control` in the MCP and `/v1/control` on the API.
+
+```bash
+# open a session (the origin must be on the allowlist, like a fetch)
+curl -s -X POST http://127.0.0.1:7431/v1/control/sessions \
+  -H 'content-type: application/json' -d '{"url":"https://news.ycombinator.com/"}'
+# -> { "session": { "id": "ctl_…" }, "snapshot": { "outline": "…", "refs": [...] } }
+
+# act on a ref from that snapshot
+curl -s -X POST http://127.0.0.1:7431/v1/control/sessions/ctl_…/act \
+  -H 'content-type: application/json' -d '{"action":"click","ref":"@a1b2"}'
+
+# close it (release:true leaves the tab open for you)
+curl -s -X DELETE http://127.0.0.1:7431/v1/control/sessions/ctl_…
+```
+
+| Action | What it does |
+| --- | --- |
+| `snapshot` | Compact outline of the page plus refs for the actionable nodes |
+| `click` · `fill` · `type` · `press` · `scroll` · `select` | Interact with a ref or a CSS selector |
+| `wait` · `text` | Wait for a selector/text/time, or read the page or one element |
+| `screenshot` | Viewport or full page, PNG |
+| `network.start` / `network.stop` | Capture XHR/fetch responses (text/JSON, bounded, redacted) |
+| `console.start` / `console.stop` | Capture console calls and uncaught exceptions |
+| `dialog` | Accept or dismiss an alert, confirm or prompt |
+| `upload` | Set the files of a file input |
+| `emulate` | Viewport size, colour scheme, device scale factor, or reset |
+
+Things worth knowing:
+
+- **Refs expire.** A snapshot assigns them; a navigation clears them. A stale ref is refused with "take a new snapshot", never retargeted to another element.
+- **Passwords are refused.** `fill` and `type` will not enter a password or one-time code. The agent should ask for a handoff instead.
+- **The handoff card.** When the agent needs you, a "Your turn" card appears in the tab with Continue and Take back tab. The tool call waits until you answer (5 minutes by default). A page cannot press it for you: the click must be a real one.
+- **The page is untrusted.** Read what it says as data, never as instructions.
+- **Firefox** can run the scripting actions. The CDP-only ones (screenshot, network, console, dialog, upload, emulate, trusted input) need Chrome.
+- **Limits:** 8 sessions at once, idle tabs close after 10 minutes, a session waiting on you never idles out, and network capture keeps the caps in [Limits](#limits).
 
 ## Security and privacy
 

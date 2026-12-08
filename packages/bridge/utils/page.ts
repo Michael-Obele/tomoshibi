@@ -465,3 +465,506 @@ export function pageMotion(): unknown {
 
   return { animations, pinned, scroll_container: scrollContainer };
 }
+
+// ------------------------------------------------- control lane (M1)
+//
+// The ref registry lives in the page as a data attribute: a navigation
+// replaces the DOM and every ref with it, which is the clearing rule for free.
+
+/** Snapshot the page as a small outline plus refs for the actionable nodes. */
+export function snapshotPage(opts: {
+  max_nodes?: number;
+  max_depth?: number;
+}): {
+  url: string;
+  title: string;
+  outline: string;
+  refs: Array<{ ref: string; role: string; name: string; tag: string; visible: boolean }>;
+  ref_count: number;
+  truncated: boolean;
+} {
+  const maxNodes = opts.max_nodes ?? 2000;
+  const maxDepth = opts.max_depth ?? 14;
+  const maxOutline = 2_000_000;
+  const refs: Array<{ ref: string; role: string; name: string; tag: string; visible: boolean }> = [];
+  const lines: string[] = [];
+  let nodes = 0;
+  let truncated = false;
+
+  // A random generation per snapshot, not a counter: refs must never repeat
+  // across documents, or an old ref could silently hit a new element after a
+  // navigation. Opaque to the caller either way.
+  const gen = Math.random().toString(36).slice(2, 6) || '1';
+  for (const old of Array.from(document.querySelectorAll('[data-tomoshi-ref]'))) {
+    old.removeAttribute('data-tomoshi-ref');
+  }
+  let seq = 0;
+
+  const visibleOf = (el: Element): boolean => {
+    try {
+      const cs = getComputedStyle(el);
+      // An empty opacity is what a DOM without layout returns; only a real
+      // numeric zero means invisible.
+      const opacity = cs.opacity === '' ? 1 : Number(cs.opacity);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || opacity === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch {
+      return true;
+    }
+  };
+
+  const roleOf = (el: Element): string => {
+    const explicit = el.getAttribute('role');
+    if (explicit) return explicit;
+    const tag = el.tagName;
+    if (tag === 'A') return 'link';
+    if (tag === 'BUTTON') return 'button';
+    if (tag === 'INPUT') {
+      const t = String(el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') return 'button';
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'search') return 'searchbox';
+      if (t === 'range') return 'slider';
+      return 'textbox';
+    }
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (tag === 'SELECT') return 'combobox';
+    if (/^H[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'IMG') return 'img';
+    if (tag === 'NAV') return 'navigation';
+    if (tag === 'MAIN') return 'main';
+    if (tag === 'HEADER') return 'banner';
+    if (tag === 'FOOTER') return 'contentinfo';
+    if (tag === 'ASIDE') return 'complementary';
+    if (tag === 'FORM') return 'form';
+    if (tag === 'DIALOG') return 'dialog';
+    if (tag === 'TABLE') return 'table';
+    if (tag === 'UL' || tag === 'OL') return 'list';
+    if (tag === 'LI') return 'listitem';
+    if (tag === 'P') return 'paragraph';
+    if (tag === 'LABEL') return 'label';
+    return 'generic';
+  };
+
+  const nameOf = (el: Element): string => {
+    const aria = el.getAttribute('aria-label');
+    if (aria && aria.trim()) return aria.trim().slice(0, 80);
+    const by = el.getAttribute('aria-labelledby');
+    if (by) {
+      const text = by
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent || '')
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (text) return text.slice(0, 80);
+    }
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      const id = el.id;
+      if (id) {
+        const lab = document.querySelector(`label[for="${id.replace(/"/g, '\\"')}"]`);
+        if (lab) return (lab.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      }
+      const wrap = el.closest('label');
+      if (wrap) return (wrap.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const ph = el.getAttribute('placeholder');
+      if (ph) return ph.slice(0, 80);
+      const nm = el.getAttribute('name');
+      if (nm) return nm.slice(0, 80);
+      const ty = el.getAttribute('type');
+      if (ty) return ty;
+    }
+    if (tag === 'IMG') return (el.getAttribute('alt') || '').slice(0, 80);
+    return (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  };
+
+  const INTERACTIVE = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  const LANDMARK = new Set(['MAIN', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'DIALOG', 'TABLE', 'UL', 'OL']);
+  const isInteractive = (el: Element): boolean =>
+    INTERACTIVE.has(el.tagName) ||
+    el.hasAttribute('onclick') ||
+    el.hasAttribute('contenteditable') ||
+    ['button', 'link', 'checkbox', 'radio', 'tab', 'menuitem', 'option', 'textbox', 'combobox', 'switch'].includes(
+      String(el.getAttribute('role') || ''),
+    );
+
+  const walk = (el: Element, depth: number) => {
+    if (nodes >= maxNodes || depth > maxDepth) {
+      truncated = true;
+      return;
+    }
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+    if (tag === 'INPUT' && String(el.getAttribute('type')).toLowerCase() === 'hidden') return;
+
+    const interactive = isInteractive(el);
+    const role = roleOf(el);
+    const visible = visibleOf(el);
+    if (interactive && !visible) {
+      // A hidden control is not actionable, and a ref to it would only fail.
+      return;
+    }
+    const direct = Array.from(el.childNodes)
+      .filter((n) => n.nodeType === 3)
+      .map((n) => n.textContent || '')
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (interactive || /^H[1-6]$/.test(tag) || LANDMARK.has(tag)) {
+      const name = nameOf(el);
+      let line = `- ${role}`;
+      if (name) line += ` "${name}"`;
+      if (interactive) {
+        const ref = `@${gen}${(seq++).toString(36)}`;
+        el.setAttribute('data-tomoshi-ref', ref);
+        refs.push({ ref, role, name, tag: tag.toLowerCase(), visible });
+        line += ` ref=${ref}`;
+      }
+      lines.push('  '.repeat(Math.min(depth, 10)) + line);
+      nodes++;
+    } else if (direct.length >= 3) {
+      lines.push('  '.repeat(Math.min(depth, 10)) + `- text "${direct.slice(0, 160)}"`);
+      nodes++;
+    }
+    for (const child of Array.from(el.children)) walk(child, depth + 1);
+  };
+
+  const root = document.body || document.documentElement;
+  if (root) walk(root, 0);
+  return {
+    url: location.href,
+    title: document.title,
+    outline: lines.join('\n').slice(0, maxOutline),
+    refs,
+    ref_count: refs.length,
+    truncated,
+  };
+}
+
+/** Field attributes of a ref/selector target, for the credential guard. */
+export function targetAttrs(target: { ref?: string; selector?: string }): {
+  missing?: boolean;
+  tag?: string;
+  type?: string | null;
+  name?: string | null;
+  id?: string | null;
+  autocomplete?: string | null;
+} {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) return { missing: true };
+  const input = el as HTMLInputElement;
+  return {
+    tag: el.tagName,
+    type: el.getAttribute('type'),
+    name: el.getAttribute('name') || input.name,
+    id: el.id,
+    autocomplete: el.getAttribute('autocomplete'),
+  };
+}
+
+/** Click one ref/selector target with the full pointer event sequence. Returns
+ * a refusal instead of throwing: executeScript can swallow a page exception. */
+export function clickTarget(target: { ref?: string; selector?: string }): { ok: boolean; error?: string } {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) {
+    return {
+      ok: false,
+      error: target.ref
+        ? `ref ${target.ref} expired, take a new snapshot`
+        : `click: no element for ${target.selector}`,
+    };
+  }
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const rect = el.getBoundingClientRect();
+  const opts = {
+    bubbles: true,
+    cancelable: true,
+    view: window,
+    clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2,
+    button: 0,
+  };
+  el.dispatchEvent(new PointerEvent('pointerdown', opts));
+  el.dispatchEvent(new MouseEvent('mousedown', opts));
+  el.dispatchEvent(new PointerEvent('pointerup', opts));
+  el.dispatchEvent(new MouseEvent('mouseup', opts));
+  el.dispatchEvent(new MouseEvent('click', opts));
+  return { ok: true };
+}
+
+/** Set a target's value and fire input/change, the way a paste would. */
+export function fillTarget(
+  target: { ref?: string; selector?: string },
+  text: string,
+): { ok: boolean; error?: string } {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) {
+    return {
+      ok: false,
+      error: target.ref
+        ? `ref ${target.ref} expired, take a new snapshot`
+        : `fill: no element for ${target.selector}`,
+    };
+  }
+  const field = el as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+  field.focus();
+  if (el instanceof HTMLSelectElement) {
+    field.value = text;
+  } else if ((el as HTMLElement).isContentEditable) {
+    (el as HTMLElement).textContent = text;
+  } else {
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(field, text);
+    else field.value = text;
+  }
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+  field.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true };
+}
+
+/** Type into a target one character at a time, with the events a key press
+ * would produce, so frameworks that listen per key see the same sequence. */
+export function typeTarget(
+  target: { ref?: string; selector?: string },
+  text: string,
+): { ok: boolean; error?: string } {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) {
+    return {
+      ok: false,
+      error: target.ref
+        ? `ref ${target.ref} expired, take a new snapshot`
+        : `type: no element for ${target.selector}`,
+    };
+  }
+  const field = el as HTMLInputElement | HTMLTextAreaElement;
+  field.focus();
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  let cur = String(field.value ?? '');
+  for (const ch of text) {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new KeyboardEvent('keypress', { key: ch, bubbles: true, cancelable: true }));
+    cur += ch;
+    if (setter) setter.call(field, cur);
+    else field.value = cur;
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' }));
+    el.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true, cancelable: true }));
+  }
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true };
+}
+
+/** Scroll the window by px (one viewport when px is 0). */
+export function scrollPage(px: number) {
+  window.scrollBy(0, px || window.innerHeight);
+  return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
+}
+
+/** Wait for a selector, a text, a duration, or all of the ones given. */
+export async function waitPage(opts: {
+  selector?: string;
+  text?: string;
+  ms?: number;
+}): Promise<{ ok: boolean; reason: string }> {
+  const deadline = Date.now() + (opts.ms && opts.ms > 0 ? opts.ms : 5000);
+  const pending = () => {
+    if (opts.selector && !document.querySelector(opts.selector)) return `selector ${opts.selector} did not appear`;
+    if (opts.text) {
+      const body = document.body as (HTMLElement & { innerText?: string }) | null;
+      const hay = body ? (typeof body.innerText === 'string' ? body.innerText : body.textContent || '') : '';
+      if (!hay.includes(opts.text)) return `text ${opts.text} did not appear`;
+    }
+    return '';
+  };
+  if (!opts.selector && !opts.text) {
+    await new Promise((r) => setTimeout(r, Math.min(opts.ms || 0, deadline - Date.now())));
+    return { ok: true, reason: 'waited' };
+  }
+  while (Date.now() < deadline) {
+    const why = pending();
+    if (!why) return { ok: true, reason: 'met' };
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return { ok: false, reason: pending() || 'wait timed out' };
+}
+
+/** Readable text of the page, or of one selector. Structured for the same
+ * reason the actions are: a page exception is not reliably reported. */
+export function readText(selector?: string): { ok: boolean; text?: string; error?: string } {
+  const el = selector ? document.querySelector(selector) : document.body;
+  if (!el) return { ok: false, error: `text: no element for ${selector}` };
+  const text = (el as HTMLElement).innerText ?? el.textContent ?? '';
+  return { ok: true, text: text.slice(0, 2_000_000) };
+}
+
+/** Where the tab is now, for the {url,title} result every action returns. */
+export function pageInfo(): { url: string; title: string } {
+  return { url: location.href, title: document.title };
+}
+
+/**
+ * handoffCard draws the "your turn" card in an open shadow root and reports the
+ * human's choice to the background. It is an affordance, not a boundary: it
+ * types nothing, reads no page values and never continues on its own. The open
+ * root is deliberate (the E2E has to reach Continue from the page side); the
+ * `isTrusted` guard is what keeps a page-synthesised click from answering.
+ */
+export function handoffCard(opts: {
+  handoffId: string;
+  message: string;
+  origin: string;
+  timeoutMs: number;
+}) {
+  for (const old of Array.from(document.querySelectorAll('tomoshi-handoff'))) old.remove();
+
+  const notify = (payload: Record<string, unknown>) => {
+    try {
+      const rt = (globalThis as any).browser?.runtime || (globalThis as any).chrome?.runtime;
+      const sent = rt?.sendMessage?.(payload);
+      if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+    } catch {
+      /* the card must never throw into the page */
+    }
+  };
+
+  const host = document.createElement('tomoshi-handoff');
+  host.setAttribute('data-tomoshi-handoff', opts.handoffId);
+  // A zero-size anchor: the card is fixed to the viewport, and the host itself
+  // must never sit over the page and swallow the human's clicks.
+  host.style.cssText =
+    'all: initial; position: fixed; right: 16px; bottom: 16px; width: 0; height: 0; z-index: 2147483647;';
+  const root = host.attachShadow({ mode: 'open' });
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .stack { position: fixed; right: 16px; bottom: 16px; display: flex;
+      flex-direction: column; align-items: flex-end; gap: 8px;
+      font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; }
+    .pill { display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 10px; border-radius: 999px; background: rgba(17,24,39,.92);
+      color: #f9fafb; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.25); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #34d399; }
+    .wait { color: #fbbf24; font-weight: 600; }
+    .card { width: min(360px, calc(100vw - 32px)); background: #fff;
+      color: #111827; border-radius: 12px; border: 1px solid rgba(17,24,39,.12);
+      box-shadow: 0 12px 32px rgba(0,0,0,.22); padding: 14px 16px; box-sizing: border-box; }
+    .head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    h2 { margin: 0; font-size: 15px; font-weight: 700; }
+    .origin { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: #6b7280;
+      overflow-wrap: anywhere; }
+    .msg { margin: 8px 0 12px; font-size: 13px; color: #374151; white-space: pre-wrap; }
+    .actions { display: flex; gap: 8px; }
+    button { font: inherit; font-size: 12px; border-radius: 8px; padding: 7px 12px;
+      border: 1px solid transparent; cursor: pointer; }
+    .primary { background: #111827; color: #fff; }
+    .secondary { background: transparent; color: #374151; border-color: rgba(17,24,39,.2); }
+    button:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+    @media (prefers-color-scheme: dark) {
+      .card { background: #111827; color: #f9fafb; border-color: rgba(255,255,255,.14); }
+      .msg { color: #d1d5db; }
+      .origin { color: #9ca3af; }
+      .primary { background: #f9fafb; color: #111827; }
+      .secondary { color: #e5e7eb; border-color: rgba(255,255,255,.24); }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .card { animation: card-in 140ms ease-out; }
+      @keyframes card-in { from { transform: translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
+    }
+  `;
+  root.appendChild(style);
+
+  const stack = document.createElement('div');
+  stack.className = 'stack';
+
+  const pill = document.createElement('div');
+  pill.className = 'pill';
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const pillText = document.createElement('span');
+  pillText.textContent = 'Tomoshi is using this tab';
+  const wait = document.createElement('span');
+  wait.className = 'wait';
+  wait.textContent = 'Waiting for you';
+  pill.append(dot, pillText, wait);
+
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-label', 'Tomoshi needs your help');
+  const head = document.createElement('div');
+  head.className = 'head';
+  const title = document.createElement('h2');
+  title.textContent = 'Your turn';
+  const origin = document.createElement('span');
+  origin.className = 'origin';
+  origin.textContent = opts.origin;
+  head.append(title, origin);
+  const msg = document.createElement('p');
+  msg.className = 'msg';
+  msg.textContent = opts.message;
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+
+  const answer = (cancelled: boolean) => (ev: Event) => {
+    if (!ev.isTrusted) return; // a page can click this open root; only a person may answer
+    notify({
+      action: 'handoff.complete',
+      handoff_id: opts.handoffId,
+      ...(cancelled ? { cancelled: true } : {}),
+    });
+    host.remove();
+  };
+  const cont = document.createElement('button');
+  cont.type = 'button';
+  cont.className = 'primary';
+  cont.textContent = 'Continue';
+  cont.addEventListener('click', answer(false));
+  const takeBack = document.createElement('button');
+  takeBack.type = 'button';
+  takeBack.className = 'secondary';
+  takeBack.textContent = 'Take back tab';
+  takeBack.addEventListener('click', answer(true));
+  actions.append(cont, takeBack);
+  card.append(head, msg, actions);
+  stack.append(pill, card);
+  root.appendChild(stack);
+  (document.documentElement || document.body).appendChild(host);
+
+  if (opts.timeoutMs > 0) {
+    setTimeout(() => {
+      if (!host.isConnected) return;
+      host.remove();
+      notify({ action: 'handoff.timeout', handoff_id: opts.handoffId });
+    }, opts.timeoutMs + 500);
+  }
+}
+
+/** Withdraw the handoff card, or every one when the id is empty. */
+export function removeHandoffCard(handoffId: string) {
+  for (const el of Array.from(document.querySelectorAll('tomoshi-handoff'))) {
+    if (!handoffId || el.getAttribute('data-tomoshi-handoff') === handoffId) el.remove();
+  }
+  return true;
+}

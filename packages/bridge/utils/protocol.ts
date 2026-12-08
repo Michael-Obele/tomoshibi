@@ -149,13 +149,153 @@ export interface FetchResult {
   collected?: ScrollHarvest;
 }
 
+/** Control lane frames (M0). The server opens one tab, relays raw CDP and
+ * closes it; `id` correlates every reply. The frames are additive, so a peer
+ * that never sends them sees the same protocol as before. */
+export interface ControlOpen {
+  id: string;
+  url?: string;
+  keep_open?: boolean;
+}
+
+export interface ControlOpened {
+  id: string;
+  tab_id: number;
+  window_id: number;
+  url: string;
+}
+
+export interface ControlCDP {
+  id: string;
+  tab_id: number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+/** One named action in a control session. Fixed vocabulary: nothing here is
+ * caller JavaScript, so the extension ships each action as a page function or
+ * a fixed CDP call. */
+export type ControlActionName =
+  | 'snapshot'
+  | 'click'
+  | 'fill'
+  | 'type'
+  | 'press'
+  | 'scroll'
+  | 'wait'
+  | 'text'
+  | 'screenshot'
+  | 'network.start'
+  | 'network.stop'
+  | 'console.start'
+  | 'console.stop'
+  | 'dialog'
+  | 'upload'
+  | 'emulate';
+
+export interface ControlAct {
+  id: string;
+  tab_id: number;
+  action: ControlActionName;
+  ref?: string;
+  selector?: string;
+  text?: string;
+  key?: string;
+  px?: number;
+  ms?: number;
+  // CDP powers (M2). accept is optional because false is a real value; an
+  // emulate with none of these set resets.
+  full_page?: boolean;
+  accept?: boolean;
+  files?: string[];
+  width?: number;
+  height?: number;
+  color_scheme?: string;
+  device_scale_factor?: number;
+}
+
+/** One CDP event forwarded from a control tab. Only the families the session
+ * subscribed to are sent, and never a page body: events are metadata. */
+export interface ControlEvent {
+  tab_id: number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+/** The server asks the tab to show a card and wait for the human. The reply is
+ * a plain control.result {ok:true}; the resolution arrives later as
+ * handoff.complete, keyed by handoff_id. timeout_ms lets the card withdraw
+ * itself when the server's wait ends. */
+export interface ControlHandoff {
+  id: string;
+  tab_id: number;
+  handoff_id: string;
+  message: string;
+  timeout_ms?: number;
+}
+
+/** The human's answer: continued, or took the tab back (cancelled). */
+export interface HandoffComplete {
+  handoff_id: string;
+  cancelled?: boolean;
+}
+
+/** What the tab is doing, mirrored from the in-page card. */
+export type PageStatusState = 'attached' | 'running' | 'waiting';
+
+export interface PageStatus {
+  tab_id: number;
+  state: PageStatusState;
+  owner: 'session' | 'user';
+  message?: string;
+  handoff_id?: string;
+}
+
+/** One actionable node a snapshot named. Refs are opaque to the caller. */
+export interface SnapshotRef {
+  ref: string;
+  role: string;
+  name: string;
+  tag: string;
+  visible: boolean;
+}
+
+export interface Snapshot {
+  url: string;
+  title: string;
+  outline: string;
+  refs: SnapshotRef[];
+  ref_count: number;
+  truncated: boolean;
+}
+
+export interface ControlResult {
+  id: string;
+  ok: boolean;
+  code?: string;
+  result?: unknown;
+  error?: string;
+}
+
+export interface ControlClose {
+  id: string;
+  tab_id: number;
+  release?: boolean;
+}
+
+export interface ControlClosed {
+  id: string;
+  tab_id: number;
+}
+
 /** Popup <-> background messages. */
 export type PopupMessage =
   | { kind: 'status' }
   | { kind: 'pair'; code: string }
   | { kind: 'forget' }
   | { kind: 'pause'; on: boolean }
-  | { kind: 'port'; port: number };
+  | { kind: 'port'; port: number }
+  | { kind: 'clear-history' };
 
 export interface BridgeState {
   connected: boolean;
@@ -166,4 +306,39 @@ export interface BridgeState {
   /** Origins the server says it will ask for. Empty on an older server. */
   allowed?: string[];
   lastRun?: { origin: string; ms: number; actions: number; at: number } | null;
+  /** Control sessions the background is hosting right now (M3). */
+  controlSessions?: number;
+  /** Last ten bridge errors, newest first, for the options diagnostics. */
+  recentErrors?: string[];
 }
+
+// Control behaviour settings (M3). Persisted by the options page under the
+// `settings` key in storage.local; the background reads them as the control
+// lane grows. Defaults are the plan's table in section 11.
+export type OpenWindow = 'current' | 'separate';
+export type TabGrouping = 'shared' | 'session' | 'none';
+export type CollapseGroups = 'auto' | 'off';
+export type AgentInput = 'trusted' | 'synthetic';
+export type HandoffNotifications = 'always' | 'recording' | 'off';
+
+export interface ControlSettings {
+  openWindow: OpenWindow;
+  tabGrouping: TabGrouping;
+  collapseGroups: CollapseGroups;
+  idleCloseMinutes: number;
+  agentInput: AgentInput;
+  muteAgentTabs: boolean;
+  handoffNotifications: HandoffNotifications;
+}
+
+export const SETTINGS_KEY = 'settings';
+
+export const DEFAULT_SETTINGS: ControlSettings = {
+  openWindow: 'current',
+  tabGrouping: 'shared',
+  collapseGroups: 'auto',
+  idleCloseMinutes: 10,
+  agentInput: 'synthetic',
+  muteAgentTabs: false,
+  handoffNotifications: 'always',
+};
