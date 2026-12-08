@@ -1,0 +1,18 @@
+[package]
+name = "mcp_server_tomoshi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+path = "src/tomoshi_mcp.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = "1.0"
+schemars = "0.8"
+zed_extension_api = "0.7.0"
+
+[dev-dependencies]
+serde_json = "1.0"

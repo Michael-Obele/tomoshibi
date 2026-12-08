@@ -1,0 +1,8 @@
+{
+  // Base URL of the running Tomoshibi API.
+  "api_url": "http://localhost:7431"
+  // Optional: API key, when the server sets API_KEYS.
+  // "api_key": "",
+  // Optional: comma list of env var names to forward, or "false".
+  // "forward_env": ""
+}

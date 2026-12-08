@@ -1,0 +1,10 @@
+id = "mcp-server-tomoshi"
+name = "Tomoshibi MCP"
+description = "Tomoshibi (tomoshi) MCP: web search and scraping through your self-hosted API, for Zed's Agent Panel"
+version = "0.1.0"
+schema_version = 1
+authors = ["Michael-Obele"]
+repository = "https://github.com/Michael-Obele/tomoshibi"
+
+[context_servers.mcp-server-tomoshi]
+name = "Tomoshibi MCP"
