@@ -5,6 +5,7 @@ import { TomoshiClient } from "./client.js";
 import { ExtractSchema, createExtractHandler } from "./tools/extract.js";
 import { DiscoverSchema, createDiscoverHandler } from "./tools/discover.js";
 import { MonitorSchema, createMonitorHandler } from "./tools/monitor.js";
+import { ControlSchema, createControlHandler } from "./tools/control.js";
 
 /**
  * Create and configure the McpServer instance.
@@ -27,12 +28,13 @@ export function createServer(): McpServer {
         tools: { listChanged: false },
       },
       instructions: [
-        'Tomoshibi MCP — 3 resource-oriented tools (≤7 philosophy, arch.md "Why 7 Tools Instead of 17"): 1 tool per domain resource with `action` enum, not 1 tool per CRUD operation. Formerly Cinder.',
+        'Tomoshibi MCP — 4 resource-oriented tools (≤7 philosophy, arch.md "Why 7 Tools Instead of 17"): 1 tool per domain resource with `action` enum, not 1 tool per CRUD operation. Formerly Cinder.',
         "",
-        "## Tools (3 — resource-oriented multiplexing)",
+        "## Tools (4 — resource-oriented multiplexing)",
         "- `tomoshi_extract` — extraction resource: `scrape` (single page → markdown) | `scrape_multi` (sync multi-URL, max 10, no Redis) | `links` (hyperlinks only) | `batch` (enqueue 20 URLs, Redis) | `batch_status` (poll batch) | `research` (search + pages) | `bridge` (pairing state and the origin allowlist the browser lane needs)",
         "- `tomoshi_discover` — discovery resource: `search` (SearXNG/Brave) | `map` (sitemap/traversal) | `crawl` (enqueue BFS, Redis) | `crawl_status` (poll crawl)",
         "- `tomoshi_monitor` — change-tracking resource: `create` | `status` | `delete` (all Redis)",
+        "- `tomoshi_control` — live browser control: `status` | `open` | `tabs` | `snapshot` | `text` | `click` | `fill` | `type` | `press` | `scroll` | `wait` | `close` (persistent tab over the paired bridge)",
         "",
         "## Tips",
         "- Use `tomoshi_discover` (search/map) first to find URLs, then `tomoshi_extract` (scrape/scrape_multi) to fetch them.",
@@ -100,6 +102,23 @@ export function createServer(): McpServer {
       },
     },
     createMonitorHandler(client) as any,
+  );
+
+  // Resource: live browser control - one persistent tab driven through the bridge
+  server.tool(
+    {
+      name: "tomoshi_control",
+      description:
+        "Browser-control resource (12 actions): `status` (extension, sessions, limits), `open` (new agent tab + first snapshot), `tabs` (list sessions), `snapshot` (fresh outline with refs), `text`/`click`/`fill`/`type`/`press`/`scroll`/`wait` (act inside the session), `close` (close or release the tab). Needs the paired bridge extension on the same machine as the API. Requires `action` + per-action params: open→url, snapshot/text/click/fill/type/press/scroll/wait/close→session (click/fill/type also need ref or selector; fill/type need text; press needs key). Refs come from the last snapshot; snapshot again after a navigation.",
+      schema: ControlSchema,
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: true,
+        idempotentHint: false,
+        destructiveHint: false,
+      },
+    },
+    createControlHandler(client) as any,
   );
 
   return server;

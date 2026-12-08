@@ -1,0 +1,67 @@
+name: mcp-registry
+
+# Publishes packages/mcp/server.json to the official MCP Registry, which feeds
+# the editor galleries (VS Code @mcp, Zed's registry migration). Run it after the
+# npm release that carries the matching version and `mcpName`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Required: mcp-publisher authenticates with GitHub Actions OIDC, no token.
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: packages/mcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Keep server.json on the package version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          node -e "
+            const fs = require('fs');
+            const j = JSON.parse(fs.readFileSync('server.json', 'utf8'));
+            if (j.version !== process.argv[1] || j.packages?.[0]?.version !== process.argv[1]) {
+              j.version = process.argv[1];
+              if (j.packages?.[0]) j.packages[0].version = process.argv[1];
+              fs.writeFileSync('server.json', JSON.stringify(j, null, 2) + '\n');
+              console.log('server.json synced to', process.argv[1]);
+            } else {
+              console.log('server.json already at', process.argv[1]);
+            }
+          " "$VERSION"
+
+      # The registry verifies ownership from the published package's mcpName,
+      # so publishing before npm has the version only fails later, less clearly.
+      - name: Check npm has this version and mcpName
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          npm view "tomoshi@$VERSION" version >/dev/null
+          npm view "tomoshi@$VERSION" mcpName | grep -q "io.github.Michael-Obele/tomoshi"
+          echo "tomoshi@$VERSION carries the registry name"
+
+      # Pinned release, not `latest`, so a registry change cannot alter what CI runs.
+      - name: Install mcp-publisher
+        run: |
+          VERSION=v1.8.23
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz" \
+            | tar xz mcp-publisher
+          chmod +x mcp-publisher
+
+      - name: Validate
+        run: ./mcp-publisher validate server.json
+
+      - name: Publish
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json

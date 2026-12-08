@@ -527,6 +527,118 @@ export interface BridgeMutationResult {
 }
 
 // ---------------------------------------------------------------------------
+// Browser control types (GET/POST /v1/control/*)
+// ---------------------------------------------------------------------------
+
+/** One live agent-controlled tab, owned by the Go API's control registry. */
+export interface ControlSession {
+  id: string;
+  tab_id: number;
+  url: string;
+  title: string;
+  origin: string;
+  state: "idle" | "running" | "waiting";
+  io?: "scripting" | "turbo";
+  created_at?: string;
+  last_used_at?: string;
+}
+
+/** One ref a snapshot handed out: the agent names it, the page resolves it. */
+export interface ControlRef {
+  ref: string;
+  role?: string;
+  name?: string;
+  tag?: string;
+  visible?: boolean;
+}
+
+/** The agent's compact view of a page. `outline` is what the model reads. */
+export interface ControlSnapshot {
+  url: string;
+  title: string;
+  outline: string;
+  refs?: ControlRef[];
+  ref_count?: number;
+  truncated?: boolean;
+}
+
+export interface ControlStatus {
+  enabled: boolean;
+  extension_connected: boolean;
+  sessions: ControlSession[];
+  limits?: Record<string, number>;
+}
+
+/** One named interaction the extension runs in the tab. Closed vocabulary. */
+export interface ControlAction {
+  action: string;
+  ref?: string;
+  selector?: string;
+  text?: string;
+  key?: string;
+  px?: number;
+  ms?: number;
+  full_page?: boolean;
+  accept?: boolean;
+  files?: string[];
+  width?: number;
+  height?: number;
+  color_scheme?: string;
+  device_scale_factor?: number;
+}
+
+export interface ControlActionResult {
+  ok: boolean;
+  action: string;
+  result?: unknown;
+  error?: string;
+}
+
+/** One captured response from a control session's network buffer. */
+export interface ControlNetworkResponse {
+  url: string;
+  method: string;
+  status: number;
+  content_type?: string;
+  resource_type?: string;
+  body?: string;
+  size_bytes?: number;
+  truncated?: boolean;
+}
+
+export interface ControlNetworkCapture {
+  responses: ControlNetworkResponse[];
+  truncated?: boolean;
+  dropped?: number;
+}
+
+/** One console call or uncaught exception captured in a control session. */
+export interface ControlConsoleEntry {
+  level: string;
+  text: string;
+  ts: number;
+}
+
+export interface ControlConsoleCapture {
+  entries: ControlConsoleEntry[];
+  truncated?: boolean;
+}
+
+/** A PNG of the session's tab, base64 like every screenshot on this API. */
+export interface ControlScreenshot {
+  screenshot_b64: string;
+  format: string;
+  full_page: boolean;
+  truncated?: boolean;
+}
+
+/** The human's answer to a handoff. Cancelled means they took the tab back. */
+export interface ControlHandoffResult {
+  resolved: boolean;
+  cancelled?: boolean;
+}
+
+// ---------------------------------------------------------------------------
 // SSRF Prevention
 // ---------------------------------------------------------------------------
 
@@ -588,6 +700,7 @@ export const TOMOSHI_TIMEOUT = {
   batchStatus: 15_000,
   links: 60_000,
   bridge: 15_000,
+  control: 120_000,
 } as const;
 
 /** Header the backend accepts per-request env overrides on (JSON object of NAME → value). */
@@ -990,6 +1103,144 @@ export class TomoshiClient {
       "/v1/bridge/unpair",
       { name: name ?? "" },
       TOMOSHI_TIMEOUT.bridge,
+    );
+  }
+
+  // ── Browser control ──────────────────────────────────────────────────
+  // These call the control lane of the bridge: a live, persistent tab on the
+  // same loopback API. Off when the bridge is not connected.
+
+  /** Extension, sessions and limits. GET /v1/control */
+  async controlStatus(): Promise<ControlStatus> {
+    return this.request<ControlStatus>(
+      "GET",
+      "/v1/control",
+      undefined,
+      TOMOSHI_TIMEOUT.bridge,
+    );
+  }
+
+  /** Open a controlled tab and take its first snapshot. POST /v1/control/sessions */
+  async controlOpen(
+    url: string,
+    keepOpen?: boolean,
+  ): Promise<{ session: ControlSession; snapshot: ControlSnapshot }> {
+    return this.request(
+      "POST",
+      "/v1/control/sessions",
+      { url, keep_open: keepOpen },
+      TOMOSHI_TIMEOUT.control,
+    );
+  }
+
+  /** List live sessions. GET /v1/control/sessions */
+  async controlSessions(): Promise<{ sessions: ControlSession[] }> {
+    return this.request(
+      "GET",
+      "/v1/control/sessions",
+      undefined,
+      TOMOSHI_TIMEOUT.bridge,
+    );
+  }
+
+  /** One session. GET /v1/control/sessions/:id */
+  async controlSession(id: string): Promise<{ session: ControlSession }> {
+    return this.request(
+      "GET",
+      `/v1/control/sessions/${encodeURIComponent(id)}`,
+      undefined,
+      TOMOSHI_TIMEOUT.bridge,
+    );
+  }
+
+  /** Run one named action in the session's tab. POST /v1/control/sessions/:id/act */
+  async controlAct(
+    id: string,
+    action: ControlAction,
+  ): Promise<ControlActionResult> {
+    return this.request(
+      "POST",
+      `/v1/control/sessions/${encodeURIComponent(id)}/act`,
+      action,
+      TOMOSHI_TIMEOUT.control,
+    );
+  }
+
+  /** Fresh snapshot with refs. GET /v1/control/sessions/:id/snapshot */
+  async controlSnapshot(id: string): Promise<{ snapshot: ControlSnapshot }> {
+    return this.request(
+      "GET",
+      `/v1/control/sessions/${encodeURIComponent(id)}/snapshot`,
+      undefined,
+      TOMOSHI_TIMEOUT.control,
+    );
+  }
+
+  /** PNG of the session's tab. POST /v1/control/sessions/:id/screenshot */
+  async controlScreenshot(id: string, fullPage?: boolean): Promise<ControlScreenshot> {
+    return this.request(
+      "POST",
+      `/v1/control/sessions/${encodeURIComponent(id)}/screenshot`,
+      { full_page: fullPage ?? false },
+      TOMOSHI_TIMEOUT.control,
+    );
+  }
+
+  /** Start/stop the network buffer, or read it. POST/GET .../network */
+  async controlNetwork(id: string, op: "start" | "stop"): Promise<{ active: boolean }>;
+  async controlNetwork(id: string, op: "get"): Promise<ControlNetworkCapture>;
+  async controlNetwork(
+    id: string,
+    op: "start" | "stop" | "get",
+  ): Promise<{ active: boolean } | ControlNetworkCapture> {
+    const path = `/v1/control/sessions/${encodeURIComponent(id)}/network`;
+    if (op === "get") {
+      return this.request<ControlNetworkCapture>("GET", path, undefined, TOMOSHI_TIMEOUT.bridge);
+    }
+    return this.request<{ active: boolean }>("POST", path, { op }, TOMOSHI_TIMEOUT.control);
+  }
+
+  /** Start/stop the console buffer, or read it. POST/GET .../console */
+  async controlConsole(id: string, op: "start" | "stop"): Promise<{ active: boolean }>;
+  async controlConsole(id: string, op: "get"): Promise<ControlConsoleCapture>;
+  async controlConsole(
+    id: string,
+    op: "start" | "stop" | "get",
+  ): Promise<{ active: boolean } | ControlConsoleCapture> {
+    const path = `/v1/control/sessions/${encodeURIComponent(id)}/console`;
+    if (op === "get") {
+      return this.request<ControlConsoleCapture>("GET", path, undefined, TOMOSHI_TIMEOUT.bridge);
+    }
+    return this.request<{ active: boolean }>("POST", path, { op }, TOMOSHI_TIMEOUT.control);
+  }
+
+  /** Close the session, or release the tab back to the user. DELETE /v1/control/sessions/:id */
+  async controlClose(id: string, release?: boolean): Promise<void> {
+    await this.request<void>(
+      "DELETE",
+      `/v1/control/sessions/${encodeURIComponent(id)}`,
+      { release: release ?? false },
+      TOMOSHI_TIMEOUT.bridge,
+    );
+  }
+
+  /**
+   * Ask the human in the tab and block until they answer.
+   * POST /v1/control/sessions/:id/handoff
+   *
+   * No client-side timeout: the server owns the wait (CONTROL_HANDOFF_TIMEOUT
+   * or timeout_ms), and aborting early would leave the card up with nobody
+   * listening. A timeout comes back as a 408 from the server.
+   */
+  async controlHandoff(
+    id: string,
+    message: string,
+    timeoutMs?: number,
+  ): Promise<ControlHandoffResult> {
+    return this.request(
+      "POST",
+      `/v1/control/sessions/${encodeURIComponent(id)}/handoff`,
+      { message, ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }) },
     );
   }
 

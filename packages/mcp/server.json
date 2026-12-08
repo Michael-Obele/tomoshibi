@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Michael-Obele/tomoshi",
+  "title": "Tomoshibi",
+  "description": "Web search and scraping MCP for your self-hosted Tomoshibi API: any site to LLM-ready markdown.",
+  "version": "1.2.3",
+  "websiteUrl": "https://github.com/Michael-Obele/tomoshibi",
+  "repository": {
+    "url": "https://github.com/Michael-Obele/tomoshibi",
+    "source": "github",
+    "id": "1119631105"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "tomoshi",
+      "version": "1.2.3",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TOMOSHI_API_URL",
+          "description": "Base URL of the Tomoshibi API to call.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "http://localhost:7431"
+        },
+        {
+          "name": "TOMOSHI_API_KEY",
+          "description": "API key, when the Tomoshibi server sets API_KEYS.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
