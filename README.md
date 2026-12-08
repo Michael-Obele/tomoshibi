@@ -136,7 +136,6 @@ Full feature matrix, methodology, and the commands to reproduce: [docs/SEARCH_CO
 | [Docs index](./docs/guides/INDEX.md)                  | Every guide in one place           |
 | [Glossary](./GLOSSARY.md)                             | Project terms                      |
 | [Design](./DESIGN.md)                                 | Design notes                       |
-| [ADRs](./docs/adr)                                    | Why decisions were made            |
 | [Contributing](./CONTRIBUTING.md)                     | Dev setup, tests, release flow     |
 
 ## Agent skills

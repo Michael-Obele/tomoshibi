@@ -1,11 +1,11 @@
 # Design notes
 
 The long-form companion to the code. Code comments stay short — one to three lines
-saying *why*, next to the lines they explain. Anything that needs a paragraph lives
+saying _why_, next to the lines they explain. Anything that needs a paragraph lives
 here instead, and the comment points at the section by name.
 
 This is a reading document, not a rulebook. Rules that a reviewer must enforce live
-in `AGENTS.md`; decisions that must outlive a refactor live in `docs/adr/`.
+in `AGENTS.md`; decisions that must outlive a refactor live in local ADRs kept out of version control.
 
 ## Docs pipeline
 
@@ -64,12 +64,12 @@ browser bundle imports it.
 SvelteKit maps a route directory to a URL literally, dots included, so
 `src/routes/llms.txt/+server.ts` is `/llms.txt` and no rewriting rule is needed:
 
-| Route directory | URL | Body |
-| --- | --- | --- |
-| `routes/llms.txt/+server.ts` | `/llms.txt` | the index |
-| `routes/llms-full.txt/+server.ts` | `/llms-full.txt` | every document concatenated |
-| `routes/docs/+server.ts` | `/docs` | the manifest, as JSON |
-| `routes/docs/[file=md]/+server.ts` | `/docs/<slug>.md` | one document |
+| Route directory                    | URL               | Body                        |
+| ---------------------------------- | ----------------- | --------------------------- |
+| `routes/llms.txt/+server.ts`       | `/llms.txt`       | the index                   |
+| `routes/llms-full.txt/+server.ts`  | `/llms-full.txt`  | every document concatenated |
+| `routes/docs/+server.ts`           | `/docs`           | the manifest, as JSON       |
+| `routes/docs/[file=md]/+server.ts` | `/docs/<slug>.md` | one document                |
 
 `/docs` and `/docs/<slug>` also have human pages. SvelteKit allows a `+page` and a
 `+server` in the same directory: `PUT`/`PATCH`/`DELETE` always go to the server, and

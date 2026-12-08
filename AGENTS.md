@@ -113,7 +113,7 @@ Dependency go one way: `cmd/` → `internal/api/` → `internal/scraper/` → `i
 - `static` → Colly. `dynamic` → Chromedp. `smart` (default) → Colly first, then `ShouldUseDynamic(html)` (`heuristics.go`) decide whether redo in Chromedp. The heuristic measures **visible text** (tags/script/style stripped), not raw HTML size: a compact server-rendered Next.js page carries `__NEXT_DATA__` and is still complete, so sizing by bytes spawned a browser for pages that needed none.
 - Page `actions` force dynamic, and `static` + actions = hard error. `screenshot` in smart mode go straight to dynamic.
 - **Challenge handling** (`internal/scraper/blocked.go`): anti-bot interstitials return HTTP **200**, so detection runs on the body. Smart mode retries once in dynamic; if both engines are blocked the service returns `*BlockedError` (HTTP 502, body `{"code":"blocked","vendor":"..."}`) and never returns the interstitial as markdown. `ANTIBOT_SOLVER_URL` points at an optional out-of-process addon implementing `domain.ChallengeSolver` (`internal/solver` is the HTTP client); the core ships no solver, so the MIT image stays small and a private/paid addon can carry its own browser stack.
-- **Network capture** (`internal/scraper/network_capture.go`): opt-in `capture_network` (dynamic only; smart forces dynamic, static is an error). Passive CDP `Network` events, one listener on the per-tab context, bodies fetched on `LoadingFinished` by one bounded goroutine — never inside the listener, which deadlocks the target loop. Only `XHR`/`Fetch` with a text/JSON MIME; request headers/cookies are never recorded; credential-shaped query params are redacted; 100 responses / 512 KiB body / 8 MiB total, deduped by hash. Result lives in `ScrapeResult.Network`, is never cached, and is drained after actions and screenshots. Chrome's own buffers are pinned to 16 MiB/1 MiB per tab (its default is 200 MB/20 MB). See `docs/adr/0001-network-capture.md`.
+- **Network capture** (`internal/scraper/network_capture.go`): opt-in `capture_network` (dynamic only; smart forces dynamic, static is an error). Passive CDP `Network` events, one listener on the per-tab context, bodies fetched on `LoadingFinished` by one bounded goroutine — never inside the listener, which deadlocks the target loop. Only `XHR`/`Fetch` with a text/JSON MIME; request headers/cookies are never recorded; credential-shaped query params are redacted; 100 responses / 512 KiB body / 8 MiB total, deduped by hash. Result lives in `ScrapeResult.Network`, is never cached, and is drained after actions and screenshots. Chrome's own buffers are pinned to 16 MiB/1 MiB per tab (its default is 200 MB/20 MB).
 - Post-scrape enrichment run in fixed order: schema extraction → summary → PII redaction → image extraction/blob fetch (bounded `errgroup`, limit 5).
 
 **Caching** = gzip-compressed JSON in Redis, 7-day TTL. Key = SHA-256 of URL + mode + _whole_ `ScrapeOptions` struct (`cacheKeyFor`), so add field to `ScrapeOptions` auto-prevent stale hit — no hand-roll narrower key. Compression deliberate (hobby-tier storage), and read path still tolerate legacy uncompressed value. `Service.cache` = two-method `cacheStore` interface, not `*redis.Client`, so test can drive cache branch; `NewService` still take concrete client and assign only when non-nil, because nil `*redis.Client` in interface is not nil interface.
@@ -140,7 +140,7 @@ Support package: `internal/extract` (deterministic CSS-selector schema extractio
 
 ## 📝 Development Conventions
 
-- **Comments are short.** One to three lines saying *why*, next to the code they explain — no essays, no design rationale, no restating what the next line does. Reasoning that needs a paragraph goes in `DESIGN.md`, under the section the comment names; a decision that must outlive a refactor graduates to `docs/adr/NNNN-*.md`. A file-long package comment is a smell: move it.
+- **Comments are short.** One to three lines saying _why_, next to the code they explain — no essays, no design rationale, no restating what the next line does. Reasoning that needs a paragraph goes in `DESIGN.md`, under the section the comment names; a decision that must outlive a refactor graduates to `docs/adr/NNNN-*.md`. A file-long package comment is a smell: move it.
 - Log through `pkg/logger` (`logger.Log`). No `fmt.Println`, no raw `log`. Package whose test exercise real callback need `TestMain` calling `logger.Init("error")` or `logger.Log` is nil and they panic.
 - Handle every error explicit; wrap with `fmt.Errorf("...: %w", err)`. No `_ = err`, no `panic` for control flow, no start goroutine without lifecycle.
 - Propagate `context.Context` into anything blocking or networked.
@@ -158,12 +158,12 @@ app** (`packages/web`), the only public host — the Go API serves `/v1` and its
 probes. Rendered at build time, so a deployed site cannot describe a different API
 than the one it documents. See "Docs pipeline" in `DESIGN.md`.
 
-| Route | What it is |
-| --- | --- |
-| `GET /llms.txt` | The [llmstxt.org](https://llmstxt.org/) v2 index: H1, summary, guidance, then H2 file lists |
-| `GET /llms-full.txt` | Every published document concatenated, for a large context window |
-| `GET /docs` | The manifest as JSON: `version` (content digest), `api_version`, per-doc `sha256` and `source` |
-| `GET /docs/<slug>.md` | One document as markdown |
+| Route                 | What it is                                                                                     |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET /llms.txt`       | The [llmstxt.org](https://llmstxt.org/) v2 index: H1, summary, guidance, then H2 file lists    |
+| `GET /llms-full.txt`  | Every published document concatenated, for a large context window                              |
+| `GET /docs`           | The manifest as JSON: `version` (content digest), `api_version`, per-doc `sha256` and `source` |
+| `GET /docs/<slug>.md` | One document as markdown                                                                       |
 
 Every response carries `X-Docs-Version`, `X-API-Version`, `X-Docs-Count`, an `ETag` and
 the spec's `Link` relations, so an agent can ask "anything new?" with `If-None-Match`
