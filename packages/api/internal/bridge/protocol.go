@@ -22,6 +22,7 @@
 package bridge
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -57,7 +58,29 @@ const (
 	MsgPing         = "ping"
 	MsgPong         = "pong"
 	MsgError        = "error"
+
+	// Control lane (M0). Additive frames: an old peer never sees them.
+	MsgControlOpen   = "control.open"
+	MsgControlOpened = "control.opened"
+	MsgControlCDP    = "control.cdp"
+	MsgControlAct    = "control.act"
+	MsgControlResult = "control.result"
+	MsgControlClose  = "control.close"
+	MsgControlClosed = "control.closed"
+	// MsgControlEvent is an unsolicited CDP event for a control tab (M2). It is
+	// not a reply: it carries tab_id, method and params, never an id.
+	MsgControlEvent = "control.event"
+	// Handoff frames (M3a): the card request, the human's answer, and the
+	// extension's mirror of the in-page state. handoff.complete is keyed by
+	// handoff_id, not by the control.handoff request id.
+	MsgControlHandoff  = "control.handoff"
+	MsgHandoffComplete = "handoff.complete"
+	MsgPageStatus      = "page.status"
 )
+
+// FeatureControl is the control lane capability, advertised by the extension
+// in hello and echoed back in status only when both sides have it.
+const FeatureControl = "control"
 
 // Error codes carried in Message.Code.
 const (
@@ -65,6 +88,7 @@ const (
 	CodePairFailed       = "pair-failed"
 	CodePairLocked       = "pair-locked"
 	CodeRefused          = "refused"
+	CodeUnsupported      = "unsupported"
 )
 
 // Fetcher errors surfaced to the scraper. They are deliberately user-facing:
@@ -76,6 +100,9 @@ var (
 	// ErrDisconnected means the socket went away mid-fetch, which is not the
 	// same as a slow page: the caller should retry rather than raise a timeout.
 	ErrDisconnected = errors.New("bridge: the browser disconnected mid-fetch")
+	// ErrUnsupported means the connected extension did not advertise the
+	// control feature, so the lane is not legal on this connection.
+	ErrUnsupported = errors.New("bridge: the connected browser does not support the control lane")
 )
 
 // ConsentRequiredError is the refusal returned when a bridge request names an
@@ -160,6 +187,43 @@ type FetchResult struct {
 	Collected *domain.ScrollHarvest `json:"collected,omitempty"`
 }
 
+// ControlRequest is one control-lane round trip: open a tab, run raw CDP
+// commands in order, then close it. The caller is trusted Go code, so this is
+// the same trust model as the turbo `evaluate` action, only without a browser
+// session in between.
+type ControlRequest struct {
+	URL      string
+	CDP      []ControlCommand
+	KeepOpen bool          // leave the tab open on close (release)
+	Timeout  time.Duration // zero means the default
+}
+
+// ControlCommand is one CDP method and its JSON params.
+type ControlCommand struct {
+	Method string
+	Params json.RawMessage
+}
+
+// ControlResult is what the round trip observed before the tab closed.
+type ControlResult struct {
+	TabID    int
+	WindowID int
+	URL      string
+	Results  []json.RawMessage // one CDP result per command, in order
+}
+
+// ControlRefusedError means the page (or the credential guard) refused an
+// action, as opposed to the browser being gone. ActionRefused is structural so
+// the control package can classify it without the bridge importing control.
+type ControlRefusedError struct {
+	Action string
+	Reason string
+}
+
+func (e *ControlRefusedError) Error() string { return e.Reason }
+
+func (e *ControlRefusedError) ActionRefused() bool { return true }
+
 // Message is the single envelope for every frame in both directions. One
 // struct with omitempty keeps the protocol debuggable with a plain JSON dump.
 type Message struct {
@@ -171,6 +235,9 @@ type Message struct {
 	Browser string `json:"browser,omitempty"`
 	Version string `json:"version,omitempty"`
 	Token   string `json:"token,omitempty"`
+	// Features is what a peer can do (hello) and what both sides agreed on
+	// (status). Optional on the wire, so an old peer's frame is unchanged.
+	Features []string `json:"features,omitempty"`
 	// Code is the pairing code in a pair frame and the error code in an error
 	// frame; Type disambiguates.
 	Code string `json:"code,omitempty"`
@@ -212,6 +279,42 @@ type Message struct {
 	HTTPStatus    int            `json:"http_status,omitempty"`
 	Ms            int64          `json:"ms,omitempty"`
 
+	// control lane (M0): open -> opened, cdp -> result, close -> closed
+	TabID    int             `json:"tab_id,omitempty"`
+	WindowID int             `json:"window_id,omitempty"`
+	Method   string          `json:"method,omitempty"`
+	Params   json.RawMessage `json:"params,omitempty"`
+	KeepOpen bool            `json:"keep_open,omitempty"`
+	Release  bool            `json:"release,omitempty"`
+	// control.act (M1): one named action and its arguments.
+	Action   string `json:"action,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+	Selector string `json:"selector,omitempty"`
+	Key      string `json:"key,omitempty"`
+	Px       int    `json:"px,omitempty"`
+	// control.act (M2): the CDP-only powers. Accept is a pointer so an
+	// explicit false survives omitempty; an emulate with every field zero
+	// resets, which is why none of them carry a non-zero default.
+	Accept            *bool    `json:"accept,omitempty"`
+	Files             []string `json:"files,omitempty"`
+	Width             int      `json:"width,omitempty"`
+	Height            int      `json:"height,omitempty"`
+	ColorScheme       string   `json:"color_scheme,omitempty"`
+	DeviceScaleFactor float64  `json:"device_scale_factor,omitempty"`
+	// OK is a pointer so control.result can say false; a plain bool with
+	// omitempty would drop the field exactly when it matters.
+	OK     *bool           `json:"ok,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  string          `json:"error,omitempty"`
+
+	// Handoff (M3a). HandoffID keys control.handoff and its later
+	// handoff.complete; Cancelled means the human took the tab back. State and
+	// Owner are the page.status mirror (attached|running|waiting, session|user).
+	HandoffID string `json:"handoff_id,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+	State     string `json:"state,omitempty"`
+	Owner     string `json:"owner,omitempty"`
+
 	// Message is the human-readable detail on an error frame.
 	Message string `json:"message,omitempty"`
 }
@@ -219,7 +322,7 @@ type Message struct {
 // AuditEvent is one line in access.log.jsonl: what was read, as whom, when.
 type AuditEvent struct {
 	TS      string `json:"ts"`
-	Event   string `json:"event"` // pair | fetch | refuse
+	Event   string `json:"event"` // pair | fetch | control | refuse
 	Device  string `json:"device,omitempty"`
 	Recipe  string `json:"recipe,omitempty"`
 	Lane    string `json:"lane,omitempty"`

@@ -67,10 +67,11 @@ func readMsg(t *testing.T, conn *websocket.Conn, timeout time.Duration) Message 
 	return msg
 }
 
-// hello runs hello and returns the server's challenge.
-func hello(t *testing.T, conn *websocket.Conn) Message {
+// hello runs hello and returns the server's challenge. Features are optional,
+// so a test can opt into a lane the way a real extension does.
+func hello(t *testing.T, conn *websocket.Conn, features ...string) Message {
 	t.Helper()
-	writeMsg(t, conn, Message{Type: MsgHello, Protocol: ProtocolVersion, Browser: "test", Version: "0.0.1"})
+	writeMsg(t, conn, Message{Type: MsgHello, Protocol: ProtocolVersion, Browser: "test", Version: "0.0.1", Features: features})
 	got := readMsg(t, conn, 3*time.Second)
 	if got.Type != MsgChallenge || got.Nonce == "" || got.Proof == "" {
 		t.Fatalf("want challenge with nonce and proof, got %+v", got)
@@ -81,10 +82,10 @@ func hello(t *testing.T, conn *websocket.Conn) Message {
 // handshake runs hello -> pair and returns the device token plus the server key
 // the extension would have stored. It also verifies the pairing proof the way
 // the real extension does: with the code the user typed.
-func handshake(t *testing.T, wsURL string, st *State) (*websocket.Conn, string) {
+func handshake(t *testing.T, wsURL string, st *State, features ...string) (*websocket.Conn, string) {
 	t.Helper()
 	conn := dial(t, wsURL)
-	ch := hello(t, conn)
+	ch := hello(t, conn, features...)
 	// The code rotates on success, so the helper verifies the proof against
 	// the value it actually sent.
 	code := st.Code()

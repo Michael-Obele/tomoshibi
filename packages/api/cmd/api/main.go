@@ -24,6 +24,7 @@ import (
 	"github.com/Michael-Obele/tomoshibi/internal/api/handlers"
 	"github.com/Michael-Obele/tomoshibi/internal/bridge"
 	"github.com/Michael-Obele/tomoshibi/internal/config"
+	"github.com/Michael-Obele/tomoshibi/internal/control"
 	"github.com/Michael-Obele/tomoshibi/internal/recipe"
 	"github.com/Michael-Obele/tomoshibi/internal/scraper"
 	"github.com/Michael-Obele/tomoshibi/internal/search"
@@ -372,7 +373,26 @@ func run() error {
 	// (the MCP) can set up the extension without shelling out to the CLI.
 	bridgeHandler := handlers.NewBridgeHandler(bridgeServer)
 
-	router := api.NewRouter(cfg, logger.Log, scrapeHandler, crawlHandler, searchHandler, bridgeHandler, redisClient)
+	// Interactive control lane: sessions over the same bridge socket. Without
+	// the bridge there is nothing to drive, so the service stays nil and the
+	// endpoints report the lane disabled.
+	controlLimits := control.Limits{
+		MaxSessions:    cfg.Control.MaxSessions,
+		IdleMinutes:    cfg.Control.IdleMinutes,
+		HandoffSeconds: cfg.Control.HandoffTimeout,
+	}
+	var controlSvc *control.Service
+	if bridgeServer != nil {
+		controlSvc = control.NewService(bridgeServer, cfg.Control.MaxSessions, cfg.Control.IdleMinutes,
+			control.WithLogger(logger.Log),
+			control.WithHandoffTimeout(time.Duration(cfg.Control.HandoffTimeout)*time.Second))
+		controlSvc.Start(ctx)
+		logger.Log.Info("Control lane ready", "max_sessions", cfg.Control.MaxSessions,
+			"idle_minutes", cfg.Control.IdleMinutes, "handoff_seconds", cfg.Control.HandoffTimeout)
+	}
+	controlHandler := handlers.NewControlHandler(controlSvc, controlLimits)
+
+	router := api.NewRouter(cfg, logger.Log, scrapeHandler, crawlHandler, searchHandler, bridgeHandler, controlHandler, redisClient)
 
 	// 5. Run Server
 	//

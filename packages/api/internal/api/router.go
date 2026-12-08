@@ -22,6 +22,7 @@ func NewRouter(
 	crawlHandler *handlers.CrawlHandler,
 	searchHandler *handlers.SearchHandler,
 	bridgeHandler *handlers.BridgeHandler,
+	controlHandler *handlers.ControlHandler,
 	redisClient *redis.Client,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
@@ -57,6 +58,7 @@ func NewRouter(
 				"insights": "/v1/insights",
 				"research": "/v1/research",
 				"bridge":   "/v1/bridge",
+				"control":  "/v1/control",
 			},
 		})
 	})
@@ -110,6 +112,24 @@ func NewRouter(
 			v1.POST("/bridge/allow", bridgeHandler.Allow)
 			v1.POST("/bridge/deny", bridgeHandler.Deny)
 			v1.POST("/bridge/unpair", bridgeHandler.Unpair)
+		}
+
+		// Interactive control lane: session-based tab driving over the same
+		// bridge socket. Registered even when disabled, so status can say so.
+		if controlHandler != nil {
+			v1.GET("/control", controlHandler.Status)
+			v1.POST("/control/sessions", controlHandler.Open)
+			v1.GET("/control/sessions", controlHandler.List)
+			v1.GET("/control/sessions/:id", controlHandler.Get)
+			v1.POST("/control/sessions/:id/act", controlHandler.Act)
+			v1.POST("/control/sessions/:id/handoff", controlHandler.Handoff)
+			v1.GET("/control/sessions/:id/snapshot", controlHandler.Snapshot)
+			v1.POST("/control/sessions/:id/screenshot", controlHandler.Screenshot)
+			v1.POST("/control/sessions/:id/network", controlHandler.Network)
+			v1.GET("/control/sessions/:id/network", controlHandler.NetworkRead)
+			v1.POST("/control/sessions/:id/console", controlHandler.Console)
+			v1.GET("/control/sessions/:id/console", controlHandler.ConsoleRead)
+			v1.DELETE("/control/sessions/:id", controlHandler.Close)
 		}
 
 		// URL discovery via sitemap/link traversal.

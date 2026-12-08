@@ -17,8 +17,21 @@ type Config struct {
 	Search SearchConfig `mapstructure:"search"`
 	// AntiBot configures the optional out-of-process challenge solver addon.
 	AntiBot AntiBotConfig `mapstructure:"antibot"`
+	// Control bounds the interactive browser-control lane.
+	Control ControlConfig `mapstructure:"control"`
 	// Telemetry is local-only search observability (JSONL + /v1/insights).
 	Telemetry TelemetryConfig `mapstructure:"telemetry"`
+}
+
+// ControlConfig bounds the session-based control lane: how many tabs may be
+// driven at once, when an unused session is closed, and how long a handoff
+// waits for the human.
+type ControlConfig struct {
+	MaxSessions int `mapstructure:"max_sessions"`
+	IdleMinutes int `mapstructure:"idle_minutes"`
+	// HandoffTimeout is the default handoff wait in seconds
+	// (CONTROL_HANDOFF_TIMEOUT, default 300).
+	HandoffTimeout int `mapstructure:"handoff_timeout"`
 }
 
 // AntiBotConfig points at an optional challenge solver. When SolverURL is
@@ -146,6 +159,9 @@ func Load() (*Config, error) {
 	v.SetDefault("brave.api_key", "")
 	v.SetDefault("antibot.solver_url", "")
 	v.SetDefault("antibot.solver_token", "")
+	v.SetDefault("control.max_sessions", 8)
+	v.SetDefault("control.idle_minutes", 10)
+	v.SetDefault("control.handoff_timeout", 300)
 	v.SetDefault("search.searxng_endpoint", "")
 	v.SetDefault("search.stealth_enabled", false)
 	v.SetDefault("search.native_enabled", true)
