@@ -13,7 +13,7 @@ tomoshibi/
 │   ├── mcp/            # MCP server — 3 tools over the API, npm `tomoshi` (7433)
 │   ├── web/            # Svelte 5 playground (7432)
 │   └── bridge/         # Browser extension — WXT + Svelte 5 + TypeScript (PolyForm NC)
-├── docs/               # tracked: SEARCH_COMPARISON, API_REFERENCE, SEARXNG_FLY, adr/
+├── docs/               # tracked: SEARCH_COMPARISON, API_REFERENCE, SEARXNG_FLY
 ├── skills/             # agent skills (indexed by skills.sh; mirrored to .agents/, .agent/)
 ├── plan/               # local design plans and release notes (gitignored)
 ├── .github/workflows/  # ci.yml, docker.yml (images), npm.yml (publish)

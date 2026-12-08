@@ -5,7 +5,7 @@ saying _why_, next to the lines they explain. Anything that needs a paragraph li
 here instead, and the comment points at the section by name.
 
 This is a reading document, not a rulebook. Rules that a reviewer must enforce live
-in `AGENTS.md`; decisions that must outlive a refactor live in local ADRs kept out of version control.
+in `AGENTS.md`; decisions that must outlive a refactor live here.
 
 ## Docs pipeline
 

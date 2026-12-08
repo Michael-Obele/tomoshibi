@@ -140,7 +140,7 @@ Support package: `internal/extract` (deterministic CSS-selector schema extractio
 
 ## 📝 Development Conventions
 
-- **Comments are short.** One to three lines saying _why_, next to the code they explain — no essays, no design rationale, no restating what the next line does. Reasoning that needs a paragraph goes in `DESIGN.md`, under the section the comment names; a decision that must outlive a refactor graduates to `docs/adr/NNNN-*.md`. A file-long package comment is a smell: move it.
+- **Comments are short.** One to three lines saying _why_, next to the code they explain — no essays, no design rationale, no restating what the next line does. Reasoning that needs a paragraph goes in `DESIGN.md`, under the section the comment names; a decision that must outlive a refactor belongs there too. A file-long package comment is a smell: move it.
 - Log through `pkg/logger` (`logger.Log`). No `fmt.Println`, no raw `log`. Package whose test exercise real callback need `TestMain` calling `logger.Init("error")` or `logger.Log` is nil and they panic.
 - Handle every error explicit; wrap with `fmt.Errorf("...: %w", err)`. No `_ = err`, no `panic` for control flow, no start goroutine without lifecycle.
 - Propagate `context.Context` into anything blocking or networked.
