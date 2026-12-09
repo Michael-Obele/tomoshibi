@@ -42,6 +42,7 @@ const CONTROL_ACTIONS = [
   "dialog",
   "upload",
   "emulate",
+  "eval",
   "close",
 ] as const;
 
@@ -60,7 +61,7 @@ const selectorField = v.pipe(
 );
 const textField = v.pipe(
   v.string(),
-  v.description("Text to enter (fill/type) or wait for (wait)"),
+  v.description("Text to enter (fill/type), wait for (wait), or the JS expression to run (eval)"),
 );
 const keyField = v.pipe(
   v.string(),
@@ -213,6 +214,12 @@ const EmulateShape = v.object({
   device_scale_factor: v.optional(scaleField),
 });
 
+const EvalShape = v.object({
+  action: v.literal("eval"),
+  session: sessionField,
+  text: textField,
+});
+
 const CloseShape = v.object({
   action: v.literal("close"),
   session: sessionField,
@@ -242,6 +249,7 @@ export const ControlSchema = v.object(
       DialogShape,
       UploadShape,
       EmulateShape,
+      EvalShape,
       CloseShape,
     ],
     {
@@ -249,14 +257,14 @@ export const ControlSchema = v.object(
         v.pipe(
           v.picklist([...CONTROL_ACTIONS]),
           v.description(
-            "Browser-control action — required. open needs `url`; page actions need `session` (and a ref or selector for click/fill/type/upload); fill/type need `text`; press needs `key`; network/console need `op`; upload needs `files`; handoff needs `message`",
+            "Browser-control action — required. open needs `url`; page actions need `session` (and a ref or selector for click/fill/type/upload); fill/type need `text`; press needs `key`; network/console need `op`; upload needs `files`; handoff needs `message`; eval needs `text` and is turbo only, off unless the API enables it",
           ),
         ),
       ),
       lenient: ["px", "ms", "timeout_ms", "width", "height", "device_scale_factor"],
     },
   ),
-  'tomoshi_control requires "action": status | open | tabs | snapshot | text | click | fill | type | press | scroll | wait | handoff | screenshot | network | console | dialog | upload | emulate | close',
+  'tomoshi_control requires "action": status | open | tabs | snapshot | text | click | fill | type | press | scroll | wait | handoff | screenshot | network | console | dialog | upload | emulate | eval | close',
 );
 
 export type ControlInput = v.InferOutput<typeof ControlSchema>;
@@ -311,10 +319,14 @@ const CONTROL_ACTION_SPECS: Record<string, ActionSpec> = {
     example: { action: "upload", session: "ctl_123", selector: "#file", files: ["/tmp/a.txt"] },
   },
   emulate: { required: ["session"], example: { action: "emulate", session: "ctl_123" } },
+  eval: {
+    required: ["session", "text"],
+    example: { action: "eval", session: "ctl_123", text: "document.title" },
+  },
   close: { required: ["session"] },
 };
 const CONTROL_USAGE =
-  "status · open → url · tabs · snapshot → session · text → session (+ref/selector) · click → session + ref|selector · fill/type → session + ref|selector + text · press → session + key · scroll → session (+px) · wait → session (+ms/text/selector) · handoff → session + message (+timeout_ms) · screenshot → session (+full_page) · network/console → session + op start|stop|get · dialog → session (+accept/text) · upload → session + ref|selector + files · emulate → session (+width/height/color_scheme/device_scale_factor; empty resets) · close → session";
+  "status · open → url · tabs · snapshot → session · text → session (+ref/selector) · click → session + ref|selector · fill/type → session + ref|selector + text · press → session + key · scroll → session (+px) · wait → session (+ms/text/selector) · handoff → session + message (+timeout_ms) · screenshot → session (+full_page) · network/console → session + op start|stop|get · dialog → session (+accept/text) · upload → session + ref|selector + files · emulate → session (+width/height/color_scheme/device_scale_factor; empty resets) · eval → session + text (turbo only, off by default) · close → session";
 
 /** Fields that may arrive as strings from untyped MCP clients. */
 const CONTROL_SHAPE = {
@@ -538,6 +550,35 @@ export function createControlHandler(client: TomoshiClient) {
           ? "The human took the tab back instead of continuing. The session is still open; ask again when the tab is handed back."
           : "The human finished, continue.";
         return { content: [{ type: "text" as const, text }] };
+      }
+
+      if (action === "eval") {
+        const result = await client.controlAct(args.session as string, {
+          action: "eval",
+          text: args.text as string,
+        });
+        if (!result.ok) {
+          return toolError(
+            `Action "eval" failed: ${result.error ?? "the page refused it"}. ` +
+              "eval is turbo only and off by default; the API must run with CONTROL_ALLOW_EVAL=true.",
+          );
+        }
+        const body = (result.result ?? {}) as {
+          value?: string;
+          type?: string;
+          truncated?: boolean;
+        };
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: [
+                body.value ?? "",
+                ...(body.truncated ? ["", "_Truncated at 256 KiB._"] : []),
+              ].join("\n"),
+            },
+          ],
+        };
       }
 
       // Page actions run in the session's tab.

@@ -70,6 +70,13 @@ function stubClient() {
       if (action.action === "fill" && action.ref === "@missing") {
         return { ok: false, action: "fill", error: "stale ref" };
       }
+      if (action.action === "eval") {
+        return {
+          ok: true,
+          action: "eval",
+          result: { value: '"Fixture Search"', type: "string", truncated: false },
+        };
+      }
       return {
         ok: true,
         action: String(action.action),
@@ -208,6 +215,21 @@ describe("tomoshi_control handler", () => {
       session: "ctl_1",
     })) as Result;
     expect(res.content[0].text).toBe("hello");
+  });
+
+  test("eval sends the expression as text and prints the value", async () => {
+    const { client, calls } = stubClient();
+    const res = (await createControlHandler(client)({
+      action: "eval",
+      session: "ctl_1",
+      text: "document.title",
+    })) as Result;
+    expect(res.isError).toBeUndefined();
+    expect(res.content[0].text).toContain("Fixture Search");
+    expect(calls[0]).toEqual({
+      method: "controlAct",
+      params: { id: "ctl_1", action: { action: "eval", text: "document.title" } },
+    });
   });
 
   test("surfaces a refused action as an error with advice", async () => {
