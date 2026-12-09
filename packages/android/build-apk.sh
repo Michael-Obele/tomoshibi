@@ -16,6 +16,8 @@ go install "golang.org/x/mobile/cmd/gobind@${PIN}"
 gomobile init
 
 cd "${REPO_ROOT}/packages/api"
+# libs/ is gitignored generated output; a fresh checkout does not have it.
+mkdir -p "${SCRIPT_DIR}/app/libs"
 gomobile bind -target=android/arm64,android/amd64 -androidapi=24 -javapkg dev.tomoshi -o ../android/app/libs/tomoshi.aar ./mobile
 
 cd "${REPO_ROOT}/packages/android"
