@@ -31,9 +31,9 @@ type fakeHandoff struct {
 }
 
 type fakeController struct {
-	opened  []string
-	actions []fakeAction
-	closed  []fakeClose
+	opened   []string
+	actions  []fakeAction
+	closed   []fakeClose
 	handoffs []fakeHandoff
 
 	openErr    error
@@ -627,4 +627,76 @@ func TestServicePageStatusMirror(t *testing.T) {
 		t.Fatalf("mirror overrode a pending handoff: %q", sess.State)
 	}
 	s.reg.EndHandoff("ctl_test")
+}
+
+func TestServiceEvalIsOptIn(t *testing.T) {
+	f := &fakeController{}
+	s := newTestService(f)
+	if _, _, err := s.Open(context.Background(), "https://example.com/", false); err != nil {
+		t.Fatal(err)
+	}
+	var ae *ActionError
+	_, err := s.Act(context.Background(), "ctl_test", Action{Action: "eval", Text: "1+1"})
+	if !errors.As(err, &ae) || !strings.Contains(ae.Reason, "CONTROL_ALLOW_EVAL") {
+		t.Fatalf("eval while disabled = %v, want an ActionError naming CONTROL_ALLOW_EVAL", err)
+	}
+	for _, a := range f.actions {
+		if a.action == "eval" {
+			t.Fatalf("eval reached the browser while disabled: %+v", a)
+		}
+	}
+}
+
+func TestServiceEvalAllowedCarriesOrigin(t *testing.T) {
+	f := &fakeController{actionRaw: json.RawMessage(`{"value":"2","truncated":false}`)}
+	s := newTestService(f, WithEvalAllowed(true))
+	if _, _, err := s.Open(context.Background(), "https://example.com/", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.Act(context.Background(), "ctl_test", Action{Action: "eval", Text: "1+1"})
+	if err != nil || string(raw) != `{"value":"2","truncated":false}` {
+		t.Fatalf("eval = %s %v", raw, err)
+	}
+	var sent Action
+	if err := json.Unmarshal(f.actions[len(f.actions)-1].params, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Action != "eval" || sent.Text != "1+1" || sent.Origin != "https://example.com" {
+		t.Fatalf("eval params lost: %+v", sent)
+	}
+}
+
+func TestServiceEvalNeedsExpression(t *testing.T) {
+	s := newTestService(&fakeController{}, WithEvalAllowed(true))
+	if _, _, err := s.Open(context.Background(), "https://example.com/", false); err != nil {
+		t.Fatal(err)
+	}
+	var ae *ActionError
+	if _, err := s.Act(context.Background(), "ctl_test", Action{Action: "eval", Text: "  "}); !errors.As(err, &ae) {
+		t.Fatalf("empty eval = %v, want ActionError", err)
+	}
+}
+
+// namedController is a controller that can label the tab it opens, like the
+// bridge does: the service must hand it the same id the agent later sees.
+type namedController struct {
+	*fakeController
+	named []string
+}
+
+func (n *namedController) OpenTabFor(ctx context.Context, url, sessionID string) (int, string, error) {
+	n.named = append(n.named, sessionID)
+	return n.fakeController.OpenTab(ctx, url)
+}
+
+func TestServiceOpenLabelsTabWithSessionID(t *testing.T) {
+	n := &namedController{fakeController: &fakeController{}}
+	s := newTestService(n)
+	sess, _, err := s.Open(context.Background(), "https://example.com/", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(n.named) != 1 || n.named[0] != sess.ID {
+		t.Fatalf("OpenTabFor got %v, want the session id %q", n.named, sess.ID)
+	}
 }

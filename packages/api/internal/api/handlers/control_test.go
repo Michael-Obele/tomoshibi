@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,9 +195,25 @@ func TestControlActInvalidAction(t *testing.T) {
 	_, body := doJSON(t, r, http.MethodPost, "/v1/control/sessions", `{"url":"https://example.com/"}`)
 	id := body["session"].(map[string]any)["id"].(string)
 
-	w, body := doJSON(t, r, http.MethodPost, "/v1/control/sessions/"+id+"/act", `{"action":"eval","script":"1+1"}`)
+	w, body := doJSON(t, r, http.MethodPost, "/v1/control/sessions/"+id+"/act", `{"action":"eval","text":"1+1"}`)
 	if w.Code != http.StatusBadRequest || body["code"] != "action-refused" {
 		t.Fatalf("eval = %d %v, want 400 action-refused", w.Code, body)
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "CONTROL_ALLOW_EVAL") {
+		t.Fatalf("the refusal does not name the flag: %q", msg)
+	}
+}
+
+func TestControlEvalWhenAllowed(t *testing.T) {
+	f := &fakeControl{}
+	svc := control.NewService(f, 8, 10, control.WithEvalAllowed(true))
+	r := newControlTestServer(t, svc)
+	_, body := doJSON(t, r, http.MethodPost, "/v1/control/sessions", `{"url":"https://example.com/"}`)
+	id := body["session"].(map[string]any)["id"].(string)
+
+	w, body := doJSON(t, r, http.MethodPost, "/v1/control/sessions/"+id+"/act", `{"action":"eval","text":"1+1"}`)
+	if w.Code != http.StatusOK || body["ok"] != true || body["action"] != "eval" {
+		t.Fatalf("eval with the flag on = %d %v, want 200 ok", w.Code, body)
 	}
 }
 

@@ -32,6 +32,9 @@ type ControlConfig struct {
 	// HandoffTimeout is the default handoff wait in seconds
 	// (CONTROL_HANDOFF_TIMEOUT, default 300).
 	HandoffTimeout int `mapstructure:"handoff_timeout"`
+	// AllowEval enables the eval control action (CONTROL_ALLOW_EVAL, default
+	// false): arbitrary JS in the tab bypasses every other guard.
+	AllowEval bool `mapstructure:"allow_eval"`
 }
 
 // AntiBotConfig points at an optional challenge solver. When SolverURL is
@@ -162,6 +165,7 @@ func Load() (*Config, error) {
 	v.SetDefault("control.max_sessions", 8)
 	v.SetDefault("control.idle_minutes", 10)
 	v.SetDefault("control.handoff_timeout", 300)
+	v.SetDefault("control.allow_eval", false)
 	v.SetDefault("search.searxng_endpoint", "")
 	v.SetDefault("search.stealth_enabled", false)
 	v.SetDefault("search.native_enabled", true)

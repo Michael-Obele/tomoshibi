@@ -25,6 +25,9 @@ type Service struct {
 	now   func() time.Time
 	// handoffTimeout is the default wait for the human (CONTROL_HANDOFF_TIMEOUT).
 	handoffTimeout time.Duration
+	// allowEval is CONTROL_ALLOW_EVAL: eval is the one action that can bypass
+	// every other guard, so it is off unless the operator says otherwise.
+	allowEval bool
 	// handoffs holds the cancel of each session's pending handoff, so a
 	// DELETE can wake the blocked HTTP call instead of leaving it to time out.
 	handoffMu sync.Mutex
@@ -69,6 +72,12 @@ func WithHandoffTimeout(d time.Duration) Option {
 			s.handoffTimeout = d
 		}
 	}
+}
+
+// WithEvalAllowed enables the eval action (CONTROL_ALLOW_EVAL). The zero value
+// is off: a caller has to opt in explicitly.
+func WithEvalAllowed(allow bool) Option {
+	return func(s *Service) { s.allowEval = allow }
 }
 
 // NewService builds the control plane over a browser seam. maxSessions and
@@ -216,13 +225,22 @@ func (s *Service) Open(ctx context.Context, rawURL string, keepOpen bool) (Sessi
 		return Session{}, Snapshot{}, &ConsentRequiredError{Origin: origin}
 	}
 
-	tabID, tabURL, err := s.ctrl.OpenTab(ctx, rawURL)
+	// The id exists before the tab so a controller that can label it (the
+	// extension's per-session group) gets the same id the agent later sees.
+	id := s.newID()
+	var tabID int
+	var tabURL string
+	if opener, ok := s.ctrl.(SessionOpener); ok {
+		tabID, tabURL, err = opener.OpenTabFor(ctx, rawURL, id)
+	} else {
+		tabID, tabURL, err = s.ctrl.OpenTab(ctx, rawURL)
+	}
 	if err != nil {
 		return Session{}, Snapshot{}, err
 	}
 	now := s.now()
 	sess := Session{
-		ID: s.newID(), TabID: tabID, URL: tabURL, Origin: origin,
+		ID: id, TabID: tabID, URL: tabURL, Origin: origin,
 		State: StateIdle, IO: IOScripting,
 		CreatedAt: now, LastUsedAt: now, KeepOpen: keepOpen,
 	}
@@ -287,7 +305,16 @@ func (s *Service) Snapshot(ctx context.Context, id string) (Snapshot, error) {
 // Act runs one named action and returns its raw result (the handler decides
 // its shape: {text}, a Snapshot, or {url,title}).
 func (s *Service) Act(ctx context.Context, id string, a Action) (json.RawMessage, error) {
-	if !actionNames[a.Action] {
+	if a.Action == "eval" {
+		// The one documented exception to the closed vocabulary, and only when
+		// the operator turned it on: it can bypass every other guard.
+		if !s.allowEval {
+			return nil, &ActionError{Action: a.Action, Reason: "eval is disabled on this API; set CONTROL_ALLOW_EVAL=true to enable it"}
+		}
+		if strings.TrimSpace(a.Text) == "" {
+			return nil, &ActionError{Action: a.Action, Reason: "needs a JavaScript expression in text"}
+		}
+	} else if !actionNames[a.Action] {
 		return nil, &ActionError{Action: a.Action, Reason: "unknown action (snapshot, click, fill, type, press, scroll, wait, text, screenshot, network.start, network.stop, console.start, console.stop, dialog, upload, emulate)"}
 	}
 	switch a.Action {
@@ -326,6 +353,8 @@ func (s *Service) Act(ctx context.Context, id string, a Action) (json.RawMessage
 	s.reg.SetState(id, StateRunning)
 	defer s.reg.SetState(id, StateIdle)
 
+	// The audit line needs the origin, and the extension never reads it.
+	a.Origin = sess.Origin
 	params, err := json.Marshal(a)
 	if err != nil {
 		return nil, err

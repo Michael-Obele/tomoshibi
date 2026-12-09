@@ -151,7 +151,7 @@ func (h *ControlHandler) Get(c *gin.Context) {
 
 // Act godoc
 // @Summary      Run one action in a control session
-// @Description  Closed vocabulary: snapshot, click, fill, type, press, scroll, wait, text. fill/type refuse credential fields.
+// @Description  Closed vocabulary: snapshot, click, fill, type, press, scroll, wait, text, screenshot, network/console capture, dialog, upload, emulate. eval runs only when CONTROL_ALLOW_EVAL is on. fill/type refuse credential fields.
 // @Tags         control
 // @Accept       json
 // @Produce      json

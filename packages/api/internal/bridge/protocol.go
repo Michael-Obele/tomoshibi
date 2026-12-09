@@ -280,12 +280,16 @@ type Message struct {
 	Ms            int64          `json:"ms,omitempty"`
 
 	// control lane (M0): open -> opened, cdp -> result, close -> closed
-	TabID    int             `json:"tab_id,omitempty"`
-	WindowID int             `json:"window_id,omitempty"`
-	Method   string          `json:"method,omitempty"`
-	Params   json.RawMessage `json:"params,omitempty"`
-	KeepOpen bool            `json:"keep_open,omitempty"`
-	Release  bool            `json:"release,omitempty"`
+	TabID    int `json:"tab_id,omitempty"`
+	WindowID int `json:"window_id,omitempty"`
+	// SessionID labels a control.open with the Go session id, so the extension
+	// can name a per-session tab group. Optional: the M0 one-shot path opens
+	// without a session.
+	SessionID string          `json:"session_id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	KeepOpen  bool            `json:"keep_open,omitempty"`
+	Release   bool            `json:"release,omitempty"`
 	// control.act (M1): one named action and its arguments.
 	Action   string `json:"action,omitempty"`
 	Ref      string `json:"ref,omitempty"`

@@ -78,6 +78,9 @@ type Action struct {
 	Key      string `json:"key,omitempty"`
 	Px       int    `json:"px,omitempty"`
 	Ms       int    `json:"ms,omitempty"`
+	// Origin is where the session's tab is, for the audit line. Filled by the
+	// service; the extension never reads it.
+	Origin string `json:"origin,omitempty"`
 
 	// CDP-only powers (turbo lane).
 	FullPage          bool     `json:"full_page,omitempty"`
@@ -185,6 +188,13 @@ type Controller interface {
 	OpenTab(ctx context.Context, url string) (tabID int, tabURL string, err error)
 	RunAction(ctx context.Context, tabID int, action string, params json.RawMessage) (json.RawMessage, error)
 	CloseTab(ctx context.Context, tabID int, release bool) error
+}
+
+// SessionOpener is an optional capability: a controller that can label the tab
+// it opens with the session id (the extension uses it for per-session groups).
+// Plain OpenTab stays the fallback.
+type SessionOpener interface {
+	OpenTabFor(ctx context.Context, url, sessionID string) (tabID int, tabURL string, err error)
 }
 
 // Connector is an optional capability: whether a browser is attached at all.

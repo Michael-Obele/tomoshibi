@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -230,7 +233,10 @@ func TestControlHandoffTimeout(t *testing.T) {
 // service, and a peer without the lane cannot inject it.
 func TestPageStatusReachesSink(t *testing.T) {
 	srv, st, wsURL := newTestServer(t)
-	type seen struct{ tab int; state, owner, message, handoff string }
+	type seen struct {
+		tab                            int
+		state, owner, message, handoff string
+	}
 	got := make(chan seen, 1)
 	srv.SubscribePageStatus(func(tabID int, state, owner, message, handoffID string) {
 		got <- seen{tabID, state, owner, message, handoffID}
@@ -307,6 +313,27 @@ func TestControlSessionRoundtrip(t *testing.T) {
 	writeMsg(t, conn, Message{Type: MsgControlClosed, ID: closeFrame.ID, TabID: 11})
 	if err := <-closed; err != nil {
 		t.Fatalf("CloseTab: %v", err)
+	}
+}
+
+// TestControlOpenCarriesSessionID: the extension titles a per-session tab group
+// with the id the agent sees, so it has to ride control.open.
+func TestControlOpenCarriesSessionID(t *testing.T) {
+	srv, st, wsURL := newTestServer(t)
+	conn, _ := handshake(t, wsURL, st, FeatureControl)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := srv.OpenTabFor(context.Background(), "http://localhost:7445/search", "ctl_abc123")
+		done <- err
+	}()
+	frame := readMsg(t, conn, 3*time.Second)
+	if frame.Type != MsgControlOpen || frame.SessionID != "ctl_abc123" {
+		t.Fatalf("want control.open with session_id ctl_abc123, got %+v", frame)
+	}
+	writeMsg(t, conn, Message{Type: MsgControlOpened, ID: frame.ID, TabID: 12, WindowID: 2, URL: frame.URL})
+	if err := <-done; err != nil {
+		t.Fatalf("OpenTabFor: %v", err)
 	}
 }
 
@@ -397,5 +424,47 @@ func TestControlSessionsDoNotSerialize(t *testing.T) {
 		if err := <-ch; err != nil {
 			t.Fatalf("CloseTab: %v", err)
 		}
+	}
+}
+
+// TestControlEvalAudit: eval can bypass every other rule, so its audit line
+// names the action and the origin, and never the expression or its value.
+func TestControlEvalAudit(t *testing.T) {
+	srv, st, wsURL := newTestServer(t)
+	conn, _ := handshake(t, wsURL, st, FeatureControl)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.RunAction(context.Background(), 51, "eval",
+			json.RawMessage(`{"text":"document.cookie","origin":"https://example.com"}`))
+		done <- err
+	}()
+	frame := readMsg(t, conn, 3*time.Second)
+	if frame.Type != MsgControlAct || frame.Action != "eval" || frame.Text != "document.cookie" {
+		t.Fatalf("want control.act eval with the expression, got %+v", frame)
+	}
+	ok := true
+	writeMsg(t, conn, Message{Type: MsgControlResult, ID: frame.ID, OK: &ok,
+		Result: json.RawMessage(`{"value":"\"session=abc\"","truncated":false}`)})
+	if err := <-done; err != nil {
+		t.Fatalf("RunAction: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(st.dir, "access.log.jsonl"))
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var found *AuditEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev AuditEvent
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Event == "control" && ev.Result == "eval" {
+			found = &ev
+		}
+	}
+	if found == nil || found.Origin != "https://example.com" {
+		t.Fatalf("eval audit line = %+v, want the origin", found)
+	}
+	if strings.Contains(string(raw), "document.cookie") || strings.Contains(string(raw), "session=abc") {
+		t.Fatal("the eval expression or its value leaked into the audit log")
 	}
 }

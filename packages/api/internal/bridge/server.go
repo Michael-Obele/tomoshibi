@@ -465,13 +465,19 @@ func (s *Server) controlSessionConn() (*client, error) {
 // OpenTab creates one background tab for a control session and leaves it open
 // until CloseTab. It satisfies control.Controller.
 func (s *Server) OpenTab(ctx context.Context, rawURL string) (int, string, error) {
+	return s.OpenTabFor(ctx, rawURL, "")
+}
+
+// OpenTabFor is OpenTab with the session id on the frame. The extension uses it
+// to title a per-session tab group; a controller without it still works.
+func (s *Server) OpenTabFor(ctx context.Context, rawURL, sessionID string) (int, string, error) {
 	c, err := s.controlSessionConn()
 	if err != nil {
 		return 0, "", err
 	}
 	ctrlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	reply, err := s.controlCall(ctrlCtx, c, Message{Type: MsgControlOpen, URL: rawURL})
+	reply, err := s.controlCall(ctrlCtx, c, Message{Type: MsgControlOpen, URL: rawURL, SessionID: sessionID})
 	if err != nil {
 		return 0, "", err
 	}
@@ -503,6 +509,7 @@ func (s *Server) RunAction(ctx context.Context, tabID int, action string, params
 		Height            int      `json:"height"`
 		ColorScheme       string   `json:"color_scheme"`
 		DeviceScaleFactor float64  `json:"device_scale_factor"`
+		Origin            string   `json:"origin"`
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &p); err != nil {
@@ -526,7 +533,13 @@ func (s *Server) RunAction(ctx context.Context, tabID int, action string, params
 	if reply.Type != MsgControlResult || reply.OK == nil || !*reply.OK {
 		return nil, &ControlRefusedError{Action: action, Reason: controlError(reply)}
 	}
-	s.state.Audit(AuditEvent{Event: "control", Result: action, Actions: 1, Note: fmt.Sprintf("tab %d", tabID)})
+	ev := AuditEvent{Event: "control", Result: action, Actions: 1, Note: fmt.Sprintf("tab %d", tabID)}
+	// eval can bypass every other rule, so its line names where it ran. The
+	// expression and its value are deliberately never logged.
+	if action == "eval" {
+		ev.Origin = p.Origin
+	}
+	s.state.Audit(ev)
 	return reply.Result, nil
 }
 
