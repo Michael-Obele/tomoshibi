@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import {
   clickTarget,
   fillTarget,
+  focusTarget,
   handoffCard,
   pageMotion,
   pageTreeDom,
@@ -12,6 +13,7 @@ import {
   settlePage,
   snapshotPage,
   targetAttrs,
+  targetRect,
 } from '../../utils/page';
 
 // A stub animation in the exact shape the settle predicate inspects.
@@ -290,6 +292,32 @@ describe('control page actions', () => {
     expect(readText().text).toContain('second');
     expect(readText('#a').text).toBe('first');
     expect(readText('#missing').ok).toBe(false);
+  });
+
+  test('targetRect centres a ref and refuses a stale one', () => {
+    const restore = stubRects();
+    try {
+      document.body.innerHTML = '<button>Go</button>';
+      const ref = snapshotPage({}).refs[0]!.ref;
+      const box = targetRect({ ref });
+      expect(box.ok).toBe(true);
+      expect(box.x).toBe(50);
+      expect(box.y).toBe(10);
+      expect(targetRect({ ref: '@missing' }).ok).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
+  test('focusTarget selects all for fill and parks the caret at the end for type', () => {
+    document.body.innerHTML = '<input id="q" value="hello" />';
+    const input = document.getElementById('q') as HTMLInputElement;
+    expect(focusTarget({ selector: '#q' }, 'fill').kind).toBe('editable');
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe(5);
+    expect(focusTarget({ selector: '#q' }, 'type').kind).toBe('editable');
+    expect(input.selectionStart).toBe(5);
+    expect(focusTarget({ selector: '#missing' }, 'fill').ok).toBe(false);
   });
 });
 

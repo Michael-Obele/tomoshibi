@@ -38,10 +38,16 @@ export const fixtureHTML = {
   <input id="q" type="text" placeholder="query" />
   <button id="go">Search</button>
   <div id="results"></div>
+  <p id="trust"></p>
   <p><a id="next" href="/results">Next page</a></p>
   <script>
     document.getElementById('go').addEventListener('click', () => {
       document.getElementById('results').textContent = 'Echo: ' + document.getElementById('q').value;
+    });
+    // Records whether the text entry was a real browser event (trusted CDP
+    // input) or a page-synthesised one, so the E2E can tell the two apart.
+    document.getElementById('q').addEventListener('input', (e) => {
+      document.getElementById('trust').textContent = 'input: ' + (e.isTrusted ? 'trusted' : 'synthetic');
     });
   </script>
 </body></html>`,
@@ -141,7 +147,8 @@ export async function buildBinaries() {
   }
 }
 
-export async function startAPI(): Promise<Subprocess> {
+export async function startAPI(extraEnv: Record<string, string> = {}): Promise<Subprocess> {
+  const port = Number(extraEnv.SERVER_PORT) || API_PORT;
   const proc = spawn([join(RUN_DIR, 'tomoshibi-api')], {
     cwd: REPO,
     env: {
@@ -153,6 +160,8 @@ export async function startAPI(): Promise<Subprocess> {
       DISABLE_WORKER: 'true',
       BRIDGE_STATE_DIR: STATE_DIR,
       REDIS_URL: '',
+      // The caller names a second instance (another port, another state dir).
+      ...extraEnv,
     },
     stdout: 'pipe',
     stderr: 'pipe',
@@ -169,7 +178,7 @@ export async function startAPI(): Promise<Subprocess> {
     }
   })();
   try {
-    await waitHttp(`http://127.0.0.1:${API_PORT}/health`, 15000);
+    await waitHttp(`http://127.0.0.1:${port}/health`, 15000);
   } catch (e) {
     throw new Error(`API did not start: ${e}\nstderr:\n${log.join('')}`);
   }

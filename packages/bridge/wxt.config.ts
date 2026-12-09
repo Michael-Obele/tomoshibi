@@ -20,7 +20,7 @@ export default defineConfig({
     permissions:
       browser === 'firefox'
         ? ['tabs', 'scripting', 'storage', 'alarms']
-        : ['tabs', 'scripting', 'storage', 'debugger', 'alarms', 'sidePanel'],
+        : ['tabs', 'scripting', 'storage', 'debugger', 'alarms', 'sidePanel', 'tabGroups', 'notifications'],
     host_permissions: ['<all_urls>'],
     ...(browser === 'firefox'
       ? {

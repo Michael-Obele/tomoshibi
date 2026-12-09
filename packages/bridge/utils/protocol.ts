@@ -156,6 +156,8 @@ export interface ControlOpen {
   id: string;
   url?: string;
   keep_open?: boolean;
+  /** The Go session id, for per-session groups and notifications. */
+  session_id?: string;
 }
 
 export interface ControlOpened {
@@ -191,7 +193,8 @@ export type ControlActionName =
   | 'console.stop'
   | 'dialog'
   | 'upload'
-  | 'emulate';
+  | 'emulate'
+  | 'eval';
 
 export interface ControlAct {
   id: string;
@@ -313,8 +316,9 @@ export interface BridgeState {
 }
 
 // Control behaviour settings (M3). Persisted by the options page under the
-// `settings` key in storage.local; the background reads them as the control
-// lane grows. Defaults are the plan's table in section 11.
+// `settings` key in storage.local; the background reads them at the moment a
+// setting applies (tab open, action, handoff). Defaults are the plan's table in
+// section 11. Idle close is not here: it is the API's CONTROL_IDLE_MINUTES.
 export type OpenWindow = 'current' | 'separate';
 export type TabGrouping = 'shared' | 'session' | 'none';
 export type CollapseGroups = 'auto' | 'off';
@@ -325,7 +329,6 @@ export interface ControlSettings {
   openWindow: OpenWindow;
   tabGrouping: TabGrouping;
   collapseGroups: CollapseGroups;
-  idleCloseMinutes: number;
   agentInput: AgentInput;
   muteAgentTabs: boolean;
   handoffNotifications: HandoffNotifications;
@@ -337,7 +340,6 @@ export const DEFAULT_SETTINGS: ControlSettings = {
   openWindow: 'current',
   tabGrouping: 'shared',
   collapseGroups: 'auto',
-  idleCloseMinutes: 10,
   agentInput: 'synthetic',
   muteAgentTabs: false,
   handoffNotifications: 'always',

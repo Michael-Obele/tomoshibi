@@ -112,6 +112,12 @@ try {
   check('the debugger permission is chrome-only (firefox has no such API)',
     perms.includes('debugger') && !(firefoxManifest.permissions || []).includes('debugger'),
     JSON.stringify({ chrome: chromeManifest.permissions, firefox: firefoxManifest.permissions }));
+  check('tab groups and notifications are chrome-only',
+    (chromeManifest.permissions || []).includes('tabGroups') &&
+      (chromeManifest.permissions || []).includes('notifications') &&
+      !(firefoxManifest.permissions || []).includes('tabGroups') &&
+      !(firefoxManifest.permissions || []).includes('notifications'),
+    JSON.stringify({ chrome: chromeManifest.permissions, firefox: firefoxManifest.permissions }));
 
   // 2. Pairing: unknown connection is asked to pair; a wrong code fails; the
   //    right code returns a token; the token re-authenticates.

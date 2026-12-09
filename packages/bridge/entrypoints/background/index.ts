@@ -18,9 +18,12 @@ import {
   BRIDGE_PATH,
   BUILTIN_MARKERS,
   DEFAULT_PORT,
+  DEFAULT_SETTINGS,
   PROTOCOL,
+  SETTINGS_KEY,
   type Action,
   type BridgeState,
+  type ControlSettings,
   type FetchRequest,
   type FetchResult,
   type IO,
@@ -36,6 +39,7 @@ import {
   clickTarget,
   clickBySelector,
   fillTarget,
+  focusTarget,
   handoffCard,
   pageInfo,
   pageMotion,
@@ -50,6 +54,7 @@ import {
   settlePage,
   snapshotPage,
   targetAttrs,
+  targetRect,
   typeIntoSelector,
   typeTarget,
   waitPage,
@@ -115,6 +120,13 @@ interface ControlTab {
 const MAX_FRAME_BYTES = 24 * 1024 * 1024;
 // A full-page capture of an endless feed is a memory bomb; clip it and say so.
 const MAX_SHOT_HEIGHT = 20000;
+// eval is bounded before it goes on the wire: a returned object can be a whole
+// document, and the agent's context is what pays for it.
+const MAX_EVAL_BYTES = 256 * 1024;
+// A notification needs an icon and the extension ships no asset, so a small
+// inline PNG keeps the manifest free of an extra file. 16x16 amber ring.
+const HANDOFF_ICON =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQEAYAAABPYyMiAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRP///////wlY99wAAAAHdElNRQfqDAgVJAnplm8zAAABlklEQVRIx2NgGGDASKzCr1/nzePmVlGF8OKPQejImxBa+SCEvnsGQi//AqEXzOHmTkr6+vWuPMkOgFjIMR3CmzIfQiefJM+fcy9C6JzFEAf96IXJMOGwuALCO/OSMothIFkfah4f1Px5MBkW7Bqm2EJobS/KLEYH2nVQ8+UgdAoiCiAuU34D4d0RxmXEM86Pe5kNGBja1uyQ5mdjYNiQfnER1zMGhoCZ+nHfpBgYqkI8nn78xcAg9Z3f+e8FQg5SNUJzQHMChFczH5fFZsKdeyXfEPbrqbflzs9FCDmklQMtDUSK41IK8zGxgDj1EdPRHKBshkspLKiJBcSpV05Ec8BdnA6AxTGxgDj1d4+gOWD5a1xKYYmLWECc+uWX0Ryw0AeXUlhigiUudB/C+MQlPrh9uRglISQ3zPGH8JI3EO9nUsDcJkiJmFLPhF1BjhOEvtpAXYth5uXAC0AMB0DL6nwIz+Q/1MVzKPRxJtQ8Hqj51TAZEmtD5e8QXkILhI5UhNDKVhD6Li+EXn4eQi+MgVh45xMucwE85rB6YohtUgAAAABJRU5ErkJggg==';
 // Events worth forwarding: metadata for the server's buffers and dialog state,
 // never response bodies (those are fetched by the Go worker, ADR 0001).
 const FORWARDED_EVENTS = new Set([
@@ -1191,6 +1203,143 @@ export default defineBackground(() => {
     }
   }
 
+  // Read at use time, never cached: the options page writes storage.local and
+  // this worker may have slept since.
+  async function getControlSettings(): Promise<ControlSettings> {
+    const stored = (await browser.storage.local.get(SETTINGS_KEY)) as {
+      settings?: Partial<ControlSettings>;
+    };
+    return { ...DEFAULT_SETTINGS, ...(stored.settings || {}) };
+  }
+
+  // The agent window is remembered in storage.session: it should outlive a
+  // worker sleep but not a browser restart, which is exactly that lifetime.
+  async function openAgentTab(url: string): Promise<any> {
+    const store = await controlStore();
+    const saved = store ? Number((await store.get('agentWindow'))?.agentWindow) : 0;
+    if (saved) {
+      try {
+        await browser.windows.get(saved);
+        return browser.tabs.create({ url, active: false, windowId: saved });
+      } catch {
+        /* the window was closed since */
+      }
+    }
+    const win = await browser.windows.create({ url, focused: false });
+    const tab = win?.tabs?.[0];
+    if (win?.id == null || tab?.id == null) throw new Error('agent window could not be created');
+    if (store) await store.set({ agentWindow: win.id });
+    return tab;
+  }
+
+  // Grouping: shared is one "Tomoshi" group per window; session is one group
+  // per control session so two agents are distinguishable. No tabGroups (or
+  // no grouping support) is a quiet no-op, never a failed open.
+  async function groupControlTab(tabId: number, windowId: number, title: string, collapse: boolean) {
+    const tabsApi = browser.tabs as any;
+    const groupsApi = (browser as any).tabGroups;
+    if (!tabsApi?.group || !groupsApi?.update) return;
+    try {
+      let groupId: number | undefined;
+      if (groupsApi.query) {
+        const found = await groupsApi.query({ title, windowId });
+        groupId = found?.[0]?.id;
+      }
+      if (groupId == null) {
+        groupId = await tabsApi.group({ tabIds: [tabId], createProperties: { windowId } });
+        await groupsApi.update(groupId, { title });
+      } else {
+        await tabsApi.group({ tabIds: [tabId], groupId });
+      }
+      if (collapse) await groupsApi.update(groupId, { collapsed: true });
+    } catch {
+      /* cosmetic: an ungrouped tab still works */
+    }
+  }
+
+  async function ungroupControlTab(tabId: number) {
+    try {
+      await (browser.tabs as any).ungroup?.(tabId);
+    } catch {
+      /* not grouped, or no tab groups in this browser */
+    }
+  }
+
+  // A collapsed group is not rendered, and CDP input/screenshots need a
+  // rendered tab. Expand it when the agent needs the tab; the user can
+  // collapse it again afterwards.
+  async function expandTabGroup(tabId: number) {
+    const groupsApi = (browser as any).tabGroups;
+    try {
+      const tab = await browser.tabs.get(tabId);
+      if (tab?.groupId == null || tab.groupId < 0 || !groupsApi?.get) return;
+      const group = await groupsApi.get(tab.groupId);
+      if (group?.collapsed) await groupsApi.update(tab.groupId, { collapsed: false });
+    } catch {
+      /* not grouped, or no tab groups */
+    }
+  }
+
+  // Everything the options page can change about a tab, applied in one place.
+  async function applyTabSettings(
+    tab: any,
+    settings: ControlSettings,
+    sessionID: string,
+  ) {
+    if (settings.muteAgentTabs) {
+      await browser.tabs.update(tab.id, { muted: true }).catch(() => {});
+    }
+    if (settings.tabGrouping === 'none' || tab.windowId == null) return;
+    const title =
+      settings.tabGrouping === 'session'
+        ? `Tomoshi ${(sessionID.replace(/^ctl_/, '') || String(tab.id)).slice(0, 6)}`
+        : 'Tomoshi';
+    await groupControlTab(tab.id, tab.windowId, title, settings.collapseGroups === 'auto');
+  }
+
+  function handoffNotificationID(tabId: number, handoffId: string): string {
+    return `handoff:${tabId}:${handoffId}`;
+  }
+
+  // A handoff is the one moment the agent is blocked on a person, so it is the
+  // one event worth a notification. Best effort: the in-page card is the real
+  // handoff and a browser without the API still shows it.
+  async function notifyHandoff(tabId: number, handoffId: string, origin: string, message: string) {
+    const notes = (browser as any).notifications;
+    if (!notes?.create) return;
+    try {
+      await notes.create(handoffNotificationID(tabId, handoffId), {
+        type: 'basic',
+        iconUrl: HANDOFF_ICON,
+        title: 'Tomoshi needs your help',
+        message: message || 'Continue in the agent tab',
+        contextMessage: origin,
+      });
+    } catch {
+      /* notifications are an affordance, never a requirement */
+    }
+  }
+
+  async function clearHandoffNotification(tabId: number, handoffId?: string) {
+    const notes = (browser as any).notifications;
+    if (!notes?.clear || !handoffId) return;
+    try {
+      await notes.clear(handoffNotificationID(tabId, handoffId));
+    } catch {
+      /* never shown */
+    }
+  }
+
+  async function focusTab(tabId: number) {
+    try {
+      await expandTabGroup(tabId);
+      const tab = await browser.tabs.update(tabId, { active: true });
+      if (tab?.windowId != null) await browser.windows.update(tab.windowId, { focused: true });
+    } catch {
+      /* the tab is gone */
+    }
+  }
+
   async function loadControlTabs(): Promise<void> {
     if (!controlTabsLoaded) {
       controlTabsLoaded = (async () => {
@@ -1273,6 +1422,9 @@ export default defineBackground(() => {
     for (const [tabId, st] of [...controlTabs.entries()]) {
       if (st.waiting) {
         await inject(tabId, removeHandoffCard as (...a: any[]) => any, [st.handoffId || '']).catch(() => {});
+        await clearHandoffNotification(tabId, st.handoffId);
+        // The tab is the human's now: leave it outside the agent's group.
+        await ungroupControlTab(tabId);
         // The agent is gone; release the debugger so the human keeps the tab
         // without an infobar. The tab itself is never closed here.
         if (st.attached && dbg?.detach) {
@@ -1313,7 +1465,11 @@ export default defineBackground(() => {
       await loadControlTabs();
       if (!verified || !paired) throw new Error('extension is not paired with this server');
       const url = String(msg.url || 'about:blank');
-      const tab = await browser.tabs.create({ url, active: false });
+      const settings = await getControlSettings();
+      const tab =
+        settings.openWindow === 'separate'
+          ? await openAgentTab(url)
+          : await browser.tabs.create({ url, active: false });
       if (tab.id == null) throw new Error('tab could not be created');
       tabId = tab.id;
       let origin = '';
@@ -1323,6 +1479,9 @@ export default defineBackground(() => {
         origin = '';
       }
       controlTabs.set(tab.id, { attached: false, waiting: false, origin, domains: [] });
+      // The group title uses the Go session id when the server sent one; the
+      // M0 one-shot open has no session, so its request id is the label.
+      await applyTabSettings(tab, settings, String(msg.session_id || id));
       await saveControlTabs();
       await recordHistory('open', origin);
       broadcast();
@@ -1353,6 +1512,7 @@ export default defineBackground(() => {
     if (!dbg || !dbg.attach) {
       throw new Error('this action needs Chrome (this browser has no debugger API)');
     }
+    await expandTabGroup(tabId);
     if (st.attached) return dbg;
     await dbg.attach({ tabId }, '1.3');
     st.attached = true;
@@ -1439,6 +1599,105 @@ export default defineBackground(() => {
     return origin ? { ...base, origin } : base;
   }
 
+  // One selector for a control target, so the trusted CDP path and the
+  // synthetic page functions drive exactly the same element.
+  function targetSelector(target: { ref?: string; selector?: string }): string {
+    return target.ref
+      ? `[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`
+      : target.selector || '';
+  }
+
+  // Trusted input: real CDP mouse events and Input.insertText, so the page sees
+  // isTrusted=true. Only used when the agentInput setting says so.
+  async function trustedClick(
+    tabId: number,
+    st: ControlTab,
+    target: { ref?: string; selector?: string },
+  ): Promise<void> {
+    const dbg = await ensureAttached(tabId, st);
+    const box = (await inject(tabId, targetRect as (...a: any[]) => any, [target])) as {
+      ok: boolean;
+      x?: number;
+      y?: number;
+      error?: string;
+    };
+    if (!box?.ok) throw new Error(box?.error || 'click: no element');
+    const x = Number(box.x) || 0;
+    const y = Number(box.y) || 0;
+    // The rect is read from the page; give layout a frame before hit-testing.
+    await sleep(60);
+    const at = { x, y };
+    await dbg.sendCommand({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
+    await dbg.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+      type: 'mousePressed', button: 'left', clickCount: 1, ...at,
+    });
+    await dbg.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
+      type: 'mouseReleased', button: 'left', clickCount: 1, ...at,
+    });
+  }
+
+  // Returns false when the target is not a text field CDP input can drive (a
+  // select), so the caller can fall back to the synthetic path.
+  async function trustedType(
+    tabId: number,
+    st: ControlTab,
+    target: { ref?: string; selector?: string },
+    text: string,
+    mode: 'fill' | 'type',
+  ): Promise<boolean> {
+    const dbg = await ensureAttached(tabId, st);
+    const focused = (await inject(tabId, focusTarget as (...a: any[]) => any, [target, mode])) as {
+      ok: boolean;
+      kind?: string;
+      error?: string;
+    };
+    if (!focused?.ok) throw new Error(focused?.error || `${mode}: no element`);
+    if (focused.kind !== 'editable') return false;
+    await dbg.sendCommand({ tabId }, 'Input.insertText', { text });
+    // insertText fires input but not change; fill's contract includes both.
+    await inject(
+      tabId,
+      (selector: string) => {
+        const el = document.querySelector(selector);
+        el?.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      },
+      [targetSelector(target)],
+    );
+    return true;
+  }
+
+  // eval's result is serialized and capped here, before it can cross the wire:
+  // the point of the cap is the agent's context, not the socket.
+  function boundEval(result: any) {
+    const value =
+      result?.value !== undefined
+        ? result.value
+        : (result?.unserializableValue ?? result?.description ?? null);
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(value) ?? String(value);
+    } catch {
+      serialized = String(value);
+    }
+    const enc = new TextEncoder();
+    const truncated = enc.encode(serialized).length > MAX_EVAL_BYTES;
+    let kept = serialized;
+    if (truncated) {
+      // Largest char prefix under the byte cap: a multibyte char must not push
+      // the result over 256 KiB just because it was counted as one.
+      let lo = 0;
+      let hi = serialized.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (enc.encode(serialized.slice(0, mid)).length <= MAX_EVAL_BYTES) lo = mid;
+        else hi = mid - 1;
+      }
+      kept = serialized.slice(0, lo);
+    }
+    return { value: kept, type: result?.type || 'unknown', truncated };
+  }
+
   // One named action in one tab. The vocabulary is closed: every branch below
   // is a fixed function from utils/page.ts or a fixed CDP call, never caller JS.
   async function onControlAct(msg: Record<string, any>) {
@@ -1500,11 +1759,16 @@ export default defineBackground(() => {
         return inject(tabId, snapshotPage as (...a: any[]) => any, [{}]);
       case 'click': {
         const before = await info();
-        const out = (await inject(tabId, clickTarget as (...a: any[]) => any, [target])) as {
-          ok: boolean;
-          error?: string;
-        };
-        if (!out?.ok) throw new Error(out?.error || 'click refused');
+        const settings = await getControlSettings();
+        if (settings.agentInput === 'trusted' && (browser as any).debugger?.attach) {
+          await trustedClick(tabId, st, target);
+        } else {
+          const out = (await inject(tabId, clickTarget as (...a: any[]) => any, [target])) as {
+            ok: boolean;
+            error?: string;
+          };
+          if (!out?.ok) throw new Error(out?.error || 'click refused');
+        }
         return afterClick(tabId, before.url);
       }
       case 'fill':
@@ -1520,12 +1784,22 @@ export default defineBackground(() => {
             `refusing to type into a credential field${target.ref ? ` (${target.ref})` : target.selector ? ` (${target.selector})` : ''}: the bridge never enters passwords or codes`,
           );
         }
-        const out = (await inject(
-          tabId,
-          (action === 'fill' ? fillTarget : typeTarget) as (...a: any[]) => any,
-          [target, String(msg.text ?? '')],
-        )) as { ok: boolean; error?: string };
-        if (!out?.ok) throw new Error(out?.error || `${action} refused`);
+        const settings = await getControlSettings();
+        // Trusted input is Chrome's CDP lane. On a browser without a debugger
+        // the setting cannot be honoured, so the working synthetic path runs
+        // instead of failing the action outright.
+        const trusted =
+          settings.agentInput === 'trusted' &&
+          !!(browser as any).debugger?.attach &&
+          (await trustedType(tabId, st, target, String(msg.text ?? ''), action === 'fill' ? 'fill' : 'type'));
+        if (!trusted) {
+          const out = (await inject(
+            tabId,
+            (action === 'fill' ? fillTarget : typeTarget) as (...a: any[]) => any,
+            [target, String(msg.text ?? '')],
+          )) as { ok: boolean; error?: string };
+          if (!out?.ok) throw new Error(out?.error || `${action} refused`);
+        }
         return info();
       }
       case 'press':
@@ -1556,6 +1830,24 @@ export default defineBackground(() => {
         };
         if (!out?.ok) throw new Error(out?.error || 'text refused');
         return { text: out.text ?? '' };
+      }
+      case 'eval': {
+        // The one documented exception to the closed vocabulary, and the Go
+        // side only sends it when CONTROL_ALLOW_EVAL is on. Turbo only.
+        const dbg = (browser as any).debugger;
+        if (!dbg?.attach) throw new Error('eval is turbo only: this browser has no debugger API');
+        const expression = String(msg.text ?? '');
+        if (!expression.trim()) throw new Error('eval needs an expression in text');
+        const attached = await ensureAttached(tabId, st);
+        const raw: any = await attached.sendCommand({ tabId }, 'Runtime.evaluate', {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+        if (raw?.exceptionDetails) {
+          throw new Error(String(raw.exceptionDetails.text || 'eval threw'));
+        }
+        return boundEval(raw?.result);
       }
       case 'screenshot': {
         const dbg = await ensureAttached(tabId, st);
@@ -1684,7 +1976,10 @@ export default defineBackground(() => {
     // separately (the session is gone), but the page must not keep the card.
     if (st?.waiting) {
       await inject(tabId, removeHandoffCard as (...a: any[]) => any, [st.handoffId || '']).catch(() => {});
+      await clearHandoffNotification(tabId, st.handoffId);
     }
+    // A released tab goes back to the human outside the agent's group.
+    await ungroupControlTab(tabId);
     const dbg = (browser as any).debugger;
     if (st?.attached && dbg?.detach) {
       try {
@@ -1727,6 +2022,7 @@ export default defineBackground(() => {
       await saveControlTabs();
       broadcast();
       // Bring the tab forward: a card in a tab nobody sees is not a handoff.
+      await expandTabGroup(tabId);
       await browser.tabs.update(tabId, { active: true }).catch(() => {});
       await inject(tabId, handoffCard as (...a: any[]) => any, [
         {
@@ -1741,6 +2037,16 @@ export default defineBackground(() => {
         handoff_id: handoffId,
         message: String(msg.message || ''),
       });
+      // "recording" behaves like "always" until a recording feature exists.
+      const settings = await getControlSettings();
+      if (settings.handoffNotifications !== 'off') {
+        await notifyHandoff(
+          tabId,
+          handoffId,
+          originOf(tab.url) || st.origin,
+          String(msg.message || ''),
+        );
+      }
       scheduleHandoffTimeout(tabId, handoffId, Number(msg.timeout_ms) || 0);
     } catch (e) {
       if (marked) {
@@ -1776,6 +2082,7 @@ export default defineBackground(() => {
     st.waiting = false;
     st.handoffId = undefined;
     await saveControlTabs();
+    await clearHandoffNotification(tabId, handoffId);
     if (msg.action === 'handoff.complete') {
       send({ type: 'handoff.complete', handoff_id: handoffId, ...(cancelled ? { cancelled: true } : {}) });
     }
@@ -1810,6 +2117,7 @@ export default defineBackground(() => {
           cur.waiting = false;
           cur.handoffId = undefined;
           await saveControlTabs();
+          await clearHandoffNotification(tabId, handoffId);
           broadcast();
           await inject(tabId, removeHandoffCard as (...a: any[]) => any, [handoffId]).catch(() => {});
         })
@@ -1841,6 +2149,11 @@ export default defineBackground(() => {
   (browser as any).debugger?.onEvent?.addListener((source: any, method: string, params: unknown) => {
     if (source?.tabId == null) return;
     forwardCDPEvent(Number(source.tabId), String(method), params).catch(() => {});
+  });
+  // A notification is a door back to the tab that needs the human.
+  (browser as any).notifications?.onClicked?.addListener((notificationId: string) => {
+    const tabId = Number(String(notificationId).split(':')[1]);
+    if (Number.isFinite(tabId) && tabId > 0) focusTab(tabId).catch(() => {});
   });
   browser.tabs.onRemoved.addListener((tabId: number) => {
     dropControlTab(tabId).catch(() => {});

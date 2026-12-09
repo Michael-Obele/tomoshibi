@@ -40,7 +40,9 @@ resetRunDir();
 const site = startFixtureSite();
 await buildBinaries();
 writePack();
-const api = await startAPI();
+// The main instance has eval on: its round trip is the browser proof. A second
+// instance with the flag off proves the refusal (Part B needs both).
+const api = await startAPI({ CONTROL_ALLOW_EVAL: 'true' });
 await installPack();
 
 const chromeDir = join(RUN_DIR, 'chrome');
@@ -87,11 +89,13 @@ try {
   //    The worker may not have started yet, so as a fallback open the popup,
   //    which pings the background and wakes it.
   let extIdReal = '';
+  let swTargetId = '';
   const findSW = async (): Promise<boolean> => {
     const { targetInfos } = await cdp!.send('Target.getTargets');
     const sw = targetInfos.find((t: any) => t.type === 'service_worker' && String(t.url).endsWith('/background.js'));
     if (sw) {
       extIdReal = String(sw.url).split('/')[2] ?? '';
+      swTargetId = String(sw.targetId);
       return true;
     }
     return false;
@@ -152,6 +156,14 @@ try {
     ),
     'openWindow select',
   );
+  check(
+    'options no longer offers an idle-close control',
+    await cdp.eval(
+      optionsSession,
+      `!document.getElementById('idleCloseMinutes') && document.body.textContent.includes('CONTROL_IDLE_MINUTES')`,
+    ),
+    'idle close belongs to the API',
+  );
   await cdp.send('Target.closeTarget', { targetId: options.targetId });
 
   // 3. Pair through the real popup UI.
@@ -201,6 +213,14 @@ try {
     }
   }, 15000, 'pairing to complete');
   check('paired through the popup UI', (readState().devices || []).length === 1);
+  // The state file is written before pair.ok reaches the extension; wait for
+  // the popup to report the extension's own paired flag, or the first scrape
+  // races it and is told "not paired".
+  await waitFor(
+    () => cdp!.eval(popupSession, `document.body.textContent.includes('Connected and paired')`).catch(() => false),
+    10000,
+    'popup to report paired',
+  );
   await cdp.send('Target.closeTarget', { targetId: popup.targetId });
 
   // 4. Scripting layer: type + click in real Chrome, read the result back.
@@ -273,12 +293,36 @@ try {
   const allow = await apiPost('/v1/bridge/allow', { hosts: ['localhost'] });
   check('control: fixture origin allowed', allow.status === 200, JSON.stringify(allow.json));
 
+  // The options page writes these; the background must read them at use time.
+  // The worker session is the shortest path to the same storage a person's
+  // settings page would write.
+  const swSession = await cdp.attach(swTargetId);
+  const settingsJSON = JSON.stringify({
+    openWindow: 'current',
+    tabGrouping: 'shared',
+    collapseGroups: 'auto',
+    agentInput: 'trusted',
+    muteAgentTabs: true,
+    handoffNotifications: 'off',
+  });
+  await cdp.eval(swSession, `chrome.storage.local.set({ settings: ${settingsJSON} }).then(() => true)`);
+
   const opened = await apiPost('/v1/control/sessions', { url: `http://localhost:${SITE_PORT}/search` });
   const sessionId = opened.json?.session?.id;
   const firstSnap = opened.json?.snapshot;
   check('control session opens with a snapshot',
     opened.status === 200 && !!sessionId && Array.isArray(firstSnap?.refs) && firstSnap.refs.length > 0,
     JSON.stringify(opened.json)?.slice(0, 400));
+
+  const openTabId = Number(opened.json?.session?.tab_id);
+  const tabState = JSON.parse(String(await cdp.eval(swSession, `(async () => {
+    const t = await chrome.tabs.get(${openTabId});
+    const g = t.groupId >= 0 ? await chrome.tabGroups.get(t.groupId) : null;
+    return JSON.stringify({ id: g && g.id, muted: !!(t.mutedInfo && t.mutedInfo.muted), group: g && g.title, collapsed: !!(g && g.collapsed) });
+  })()`)));
+  check('the settings muted, grouped and collapsed the agent tab',
+    tabState.muted === true && tabState.group === 'Tomoshi' && tabState.collapsed === true,
+    JSON.stringify(tabState));
 
   const inputRef = firstSnap?.refs?.find((r: any) => r.tag === 'input')?.ref;
   const buttonRef = firstSnap?.refs?.find((r: any) => r.tag === 'button')?.ref;
@@ -289,11 +333,31 @@ try {
   const filled = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'fill', ref: inputRef, text: 'hello control' });
   check('control fill ran in the real page', filled.status === 200 && filled.json?.ok === true, JSON.stringify(filled.json));
 
+  // The fixture records isTrusted on every input event, so this is what says
+  // the agentInput=trusted setting really reached CDP input and not the
+  // synthetic page path.
+  const trust = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'text', selector: '#trust' });
+  check('trusted input produced a trusted input event',
+    String(trust.json?.result?.text || '').includes('trusted'),
+    JSON.stringify(trust.json)?.slice(0, 200));
+
   const waited = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'wait', selector: '#q', ms: 2000 });
   check('control wait sees the selector', waited.status === 200 && waited.json?.ok === true, JSON.stringify(waited.json));
 
   const clicked = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'click', ref: buttonRef });
   check('control click ran in the real page', clicked.status === 200 && clicked.json?.ok === true, JSON.stringify(clicked.json));
+
+  // Back to the synthetic path for the rest of the run: the trusted lane is
+  // proven above, and the later blocks (dialogs, handoff) expect today's
+  // behaviour. Grouping stays on so every later tab exercises it too.
+  await cdp.eval(swSession, `chrome.storage.local.set({ settings: ${JSON.stringify({
+    openWindow: 'current',
+    tabGrouping: 'none',
+    collapseGroups: 'auto',
+    agentInput: 'synthetic',
+    muteAgentTabs: false,
+    handoffNotifications: 'off',
+  })} }).then(() => true)`);
 
   const read = await apiPost(`/v1/control/sessions/${sessionId}/act`, { action: 'text' });
   check('control text reads the click result back',
@@ -436,6 +500,45 @@ try {
   check('control emulate reset', emulatedReset.status === 200 && emulatedReset.json?.ok === true,
     JSON.stringify(emulatedReset.json));
 
+  // eval behind CONTROL_ALLOW_EVAL (this API runs with it on).
+  const evalValue = await apiPost(`/v1/control/sessions/${cdpId}/act`, {
+    action: 'eval', text: '({ sum: 1 + 1, title: document.title })',
+  });
+  const evalText = String(evalValue.json?.result?.value || '');
+  check('control eval returned a value from the tab',
+    evalValue.status === 200 && evalText.includes('"sum":2') && evalText.includes('Fixture Control'),
+    JSON.stringify(evalValue.json)?.slice(0, 300));
+
+  const evalBig = await apiPost(`/v1/control/sessions/${cdpId}/act`, {
+    action: 'eval', text: `'x'.repeat(${300 * 1024})`,
+  });
+  check('control eval truncates at 256 KiB and flags it',
+    evalBig.status === 200 && evalBig.json?.result?.truncated === true &&
+      String(evalBig.json?.result?.value || '').length === 256 * 1024,
+    JSON.stringify({ status: evalBig.status, len: String(evalBig.json?.result?.value || '').length, truncated: evalBig.json?.result?.truncated }));
+
+  // The same action on an API that did not opt in: refused, and the message
+  // names the flag instead of pretending the action does not exist.
+  const evalOffApi = await startAPI({
+    SERVER_PORT: '7440',
+    CONTROL_ALLOW_EVAL: 'false',
+    BRIDGE_STATE_DIR: join(RUN_DIR, 'state-eval-off'),
+  });
+  try {
+    const offRes = await fetch('http://127.0.0.1:7440/v1/control/sessions/ctl_missing/act', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': API_KEY },
+      body: JSON.stringify({ action: 'eval', text: '1+1' }),
+    });
+    const offBody: any = await offRes.json();
+    check('control eval is refused when CONTROL_ALLOW_EVAL is off',
+      offRes.status === 400 && offBody?.code === 'action-refused' &&
+        String(offBody?.error || '').includes('CONTROL_ALLOW_EVAL'),
+      JSON.stringify(offBody));
+  } finally {
+    evalOffApi.kill();
+  }
+
   const netStop = await apiPost(`/v1/control/sessions/${cdpId}/network`, { op: 'stop' });
   check('control network capture stops', netStop.status === 200 && netStop.json?.active === false,
     JSON.stringify(netStop.json));
@@ -520,26 +623,36 @@ try {
     })()`);
   check('handoff Continue is reachable from the page side', !!rectRaw, String(rectRaw));
   if (rectRaw) {
-    const { x, y } = JSON.parse(rectRaw);
-    // Focus the button the way a person tabbing to it would. The card never
-    // steals focus itself; this is the E2E doing it explicitly.
-    await cdp.eval(hSession,
-      `(() => {
-        const h = document.querySelector('tomoshi-handoff');
-        const b = h && h.shadowRoot && [...h.shadowRoot.querySelectorAll('button')].find((x) => (x.textContent || '') === 'Continue');
-        if (b) b.focus();
-        return !!b;
-      })()`);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, hSession);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, hSession);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, hSession);
-    // A mouse event is hit-tested against the last composited frame, which can
-    // lag a just-injected shadow card. If the click missed, activate the
-    // focused button by keyboard: a trusted click either way, no flake.
-    await wait(200);
-    if (await cdp.eval(hSession, `!!document.querySelector('tomoshi-handoff')`)) {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' }, hSession);
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, hSession);
+    const stillUp = () => cdp!.eval(hSession, `!!document.querySelector('tomoshi-handoff')`);
+    // Fresh rect plus focus each attempt: a missed mouse click moves focus to
+    // the page body, so the Enter fallback has to re-focus the button.
+    const aim = async (): Promise<string> =>
+      cdp!.eval(hSession,
+        `(() => {
+          const h = document.querySelector('tomoshi-handoff');
+          const b = h && h.shadowRoot && [...h.shadowRoot.querySelectorAll('button')].find((x) => (x.textContent || '') === 'Continue');
+          if (!b) return '';
+          b.focus();
+          const r = b.getBoundingClientRect();
+          return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+        })()`);
+    // Mouse hit-testing can lag a just-injected shadow card; a few trusted
+    // attempts (click, then Enter on the refocused button) are still a person's
+    // gestures, unlike a synthetic click the isTrusted guard would refuse.
+    for (let attempt = 0; attempt < 3 && (await stillUp()); attempt++) {
+      const raw = await aim();
+      if (!raw) break;
+      const { x, y } = JSON.parse(raw);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, hSession);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }, hSession);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }, hSession);
+      await wait(300);
+      if (await stillUp()) {
+        await aim();
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' }, hSession);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, hSession);
+        await wait(300);
+      }
     }
   }
 

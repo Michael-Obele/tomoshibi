@@ -1,6 +1,6 @@
 {
   "name": "@tomoshibi/bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Lets your local Tomoshibi read and drive pages in the browser you are already signed into. Loopback only; pairs with one code.",

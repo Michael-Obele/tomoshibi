@@ -99,8 +99,8 @@
   <section class="card">
     <h2>Behaviour</h2>
     <p class="hint">
-      Saved now, applied as the matching control features land. The API also has
-      its own idle timeout for sessions.
+      Applies to new agent tabs and handoffs. Idle close is not an extension
+      setting: the API closes a session with <code>CONTROL_IDLE_MINUTES</code>.
     </p>
     <label class="row">
       <span>Open agent tabs</span>
@@ -141,23 +141,10 @@
         <option value="off">Off</option>
       </select>
     </label>
-    <label class="row">
+    <div class="row">
       <span>Close idle tabs after</span>
-      <span class="inline">
-        <input
-          id="idleCloseMinutes"
-          type="number"
-          min="1"
-          max="1440"
-          value={settings.idleCloseMinutes}
-          onchange={(e) => {
-            const n = Number((e.currentTarget as HTMLInputElement).value);
-            saveSetting({ idleCloseMinutes: Number.isFinite(n) && n > 0 ? n : DEFAULT_SETTINGS.idleCloseMinutes });
-          }}
-        />
-        <span class="muted">minutes</span>
-      </span>
-    </label>
+      <span class="muted">set by the API's <code>CONTROL_IDLE_MINUTES</code>, not here</span>
+    </div>
     <label class="row">
       <span>Agent input</span>
       <select

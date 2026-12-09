@@ -645,6 +645,81 @@ export function snapshotPage(opts: {
   };
 }
 
+/** Resolve a target and report its clickable centre after scrolling it into
+ * view, for trusted CDP input. */
+export function targetRect(target: { ref?: string; selector?: string }): {
+  ok: boolean;
+  x?: number;
+  y?: number;
+  error?: string;
+} {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) {
+    return {
+      ok: false,
+      error: target.ref
+        ? `ref ${target.ref} expired, take a new snapshot`
+        : `no element for ${target.selector}`,
+    };
+  }
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const rect = el.getBoundingClientRect();
+  if (!rect.width && !rect.height) return { ok: false, error: 'element has no box' };
+  return { ok: true, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+}
+
+/** Focus a target for trusted text input and put the caret where the mode
+ * needs it: all selected for fill (insertText replaces), at the end for type.
+ * kind "select" means CDP text input cannot drive it; use the synthetic path. */
+export function focusTarget(
+  target: { ref?: string; selector?: string },
+  mode: 'fill' | 'type',
+): { ok: boolean; kind?: 'editable' | 'select'; error?: string } {
+  const el = target.ref
+    ? document.querySelector(`[data-tomoshi-ref="${target.ref.replace(/"/g, '\\"')}"]`)
+    : target.selector
+      ? document.querySelector(target.selector)
+      : null;
+  if (!el) {
+    return {
+      ok: false,
+      error: target.ref
+        ? `ref ${target.ref} expired, take a new snapshot`
+        : `no element for ${target.selector}`,
+    };
+  }
+  (el as HTMLElement).focus();
+  if (el instanceof HTMLSelectElement) return { ok: true, kind: 'select' };
+  if (mode === 'fill') {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      // Number/date inputs reject select(); insertText still lands at the caret.
+      try {
+        el.select();
+      } catch {
+        /* selection unsupported on this input type */
+      }
+    } else if ((el as HTMLElement).isContentEditable) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    const end = String(el.value ?? '').length;
+    try {
+      el.setSelectionRange(end, end);
+    } catch {
+      /* not a text input */
+    }
+  }
+  return { ok: true, kind: 'editable' };
+}
+
 /** Field attributes of a ref/selector target, for the credential guard. */
 export function targetAttrs(target: { ref?: string; selector?: string }): {
   missing?: boolean;
