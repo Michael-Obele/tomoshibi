@@ -1,0 +1,53 @@
+apply plugin: 'com.android.application'
+
+// Signed release builds read keystore.properties (gitignored, never commit):
+// copy keystore.properties.example, or let CI write it from secrets.
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+
+android {
+    namespace 'dev.tomoshi.android'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.tomoshi.android'
+        minSdkVersion 24
+        targetSdkVersion 36
+        versionCode 1
+        versionName '1.0'
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
+            // gomobile .so must not be shrunk/obfuscated in v1; revisit with release packaging.
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+}
+
+dependencies {
+    implementation files('libs/tomoshi.aar')
+}

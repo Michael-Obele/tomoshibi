@@ -1,0 +1,71 @@
+name: android
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["android-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-go@v4
+        with:
+          go-version-file: packages/api/go.mod
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK components and NDK
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Decode signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tomoshi-release.keystore"
+          {
+            echo "storeFile=$RUNNER_TEMP/tomoshi-release.keystore"
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+          } > packages/android/keystore.properties
+
+      - name: Build signed release
+        run: ./build-apk.sh release
+        working-directory: packages/android
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomoshi-android-${{ github.ref_name }}
+          path: |
+            packages/android/app/build/outputs/apk/release/*.apk
+            packages/android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+
+      - name: GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            packages/android/app/build/outputs/apk/release/*.apk \
+            packages/android/app/build/outputs/bundle/release/*.aab \
+            --title "Tomoshi Android ${{ github.ref_name }}" \
+            --generate-notes

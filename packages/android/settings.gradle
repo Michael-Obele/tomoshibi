@@ -1,0 +1,2 @@
+rootProject.name = 'tomoshi-android'
+include ':app'

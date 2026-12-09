@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Loopback only: the WebView and dashboard talk to the in-process server at
+     127.0.0.1. At targetSdk 36 there is no implicit localhost cleartext
+     allowance (that starts at API 37), so permit it for loopback domains
+     only and keep cleartext denied everywhere else. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
