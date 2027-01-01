@@ -183,6 +183,12 @@ type ScrapeOptions struct {
 	// crawl follows links it did not choose, and following a sign-out link
 	// would end the user's real session. It is not a wire field; a caller
 	// cannot ask for it.
+	// WaitForHuman makes batch calls (multi-scrape, research, search) poll
+	// challenged bridge tabs and retry them until the human has cleared the
+	// checks, instead of returning the challenges with partial results.
+	WaitForHuman   bool `json:"wait_for_human,omitempty"`
+	HumanTimeoutMS int  `json:"human_timeout_ms,omitempty"`
+
 	AllowBorrow bool `json:"-"`
 }
 

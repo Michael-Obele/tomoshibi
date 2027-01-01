@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -48,6 +49,10 @@ type ScrapeRequest struct {
 	// browser only when the anonymous answer is a block or a shell, and only for
 	// an allowed origin). A recipe is not required for "bridge": see D30.
 	Transport string `json:"transport,omitempty"`
+	// WaitForHuman polls challenged bridge tabs and retries them (see
+	// domain.ScrapeOptions). Off by default: challenges return at once.
+	WaitForHuman   bool `json:"wait_for_human,omitempty"`
+	HumanTimeoutMS int  `json:"human_timeout_ms,omitempty"`
 	// Named built-ins on the bridge lane (D33). A closed vocabulary: no
 	// caller-supplied JS ever runs in a signed-in tab.
 	Settle        *domain.SettleOptions        `json:"settle,omitempty"`
@@ -222,6 +227,9 @@ func scrapeErrorBody(err error) gin.H {
 		body["code"] = "blocked"
 		if blocked.Vendor != "" {
 			body["vendor"] = blocked.Vendor
+		}
+		if item, ok := challengeFromBlocked(blocked.URL, blocked); ok {
+			body["challenges"] = []ChallengeItem{item}
 		}
 	case errors.As(err, &consent):
 		// The browser may not be pointed here until a human says so. The origin
@@ -437,6 +445,8 @@ func (h *ScrapeHandler) Scrape(c *gin.Context) {
 		PageTree:           req.PageTree,
 		PageTreeOpts:       req.PageTreeOpts,
 		Motion:             req.Motion,
+		WaitForHuman:       req.WaitForHuman,
+		HumanTimeoutMS:     req.HumanTimeoutMS,
 		// A direct scrape is a URL a person or an agent chose, so the borrow
 		// lane is allowed here and nowhere else (crawl and monitor deliberately
 		// leave this false).
@@ -454,6 +464,33 @@ func (h *ScrapeHandler) Scrape(c *gin.Context) {
 	if hasURLs {
 		logger.Log.Info("Multi-scrape request", "count", len(req.URLs), "mode", mode)
 		results := make([]MultiScrapeItem, len(req.URLs))
+		byIdx := make([]*ChallengeItem, len(req.URLs))
+		buildItem := func(res *domain.ScrapeResult) MultiScrapeItem {
+			var title string
+			if res.Markdown != "" || res.HTML != "" {
+				title = extractTitle(*res)
+			}
+			return MultiScrapeItem{
+				URL:           res.URL,
+				Title:         title,
+				WordCount:     wordCount(res.Markdown),
+				Markdown:      res.Markdown,
+				HTML:          res.HTML,
+				Metadata:      res.Metadata,
+				Screenshot:    res.Screenshot,
+				Images:        res.Images,
+				Links:         res.Links,
+				Extracted:     res.Extracted,
+				Summary:       res.Summary,
+				Evaluations:   res.Evaluations,
+				ExtractedData: res.ExtractedData,
+				Network:       res.Network,
+				Provenance:    res.Provenance,
+				PageTree:      res.PageTree,
+				Motion:        res.Motion,
+				Collected:     res.Collected,
+			}
+		}
 		g, ctx := errgroup.WithContext(c.Request.Context())
 		g.SetLimit(5)
 		for i, u := range req.URLs {
@@ -466,32 +503,12 @@ func (h *ScrapeHandler) Scrape(c *gin.Context) {
 					}
 					logger.Log.Warn("Multi-scrape item failed", "url", u, "error", err)
 					results[i] = MultiScrapeItem{URL: u, Error: err.Error()}
+					if item, ok := challengeFromBlocked(u, err); ok {
+						byIdx[i] = &item
+					}
 					return nil
 				}
-				var title string
-				if res.Markdown != "" || res.HTML != "" {
-					title = extractTitle(*res)
-				}
-				results[i] = MultiScrapeItem{
-					URL:           res.URL,
-					Title:         title,
-					WordCount:     wordCount(res.Markdown),
-					Markdown:      res.Markdown,
-					HTML:          res.HTML,
-					Metadata:      res.Metadata,
-					Screenshot:    res.Screenshot,
-					Images:        res.Images,
-					Links:         res.Links,
-					Extracted:     res.Extracted,
-					Summary:       res.Summary,
-					Evaluations:   res.Evaluations,
-					ExtractedData: res.ExtractedData,
-					Network:       res.Network,
-					Provenance:    res.Provenance,
-					PageTree:      res.PageTree,
-					Motion:        res.Motion,
-					Collected:     res.Collected,
-				}
+				results[i] = buildItem(res)
 				return nil
 			})
 		}
@@ -500,16 +517,64 @@ func (h *ScrapeHandler) Scrape(c *gin.Context) {
 			c.JSON(scrapeErrorStatus(err), scrapeErrorBody(err))
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"results": results})
+		// Every challenged tab is listed at once, not just the first failure.
+		var pending []ChallengeItem
+		queues := map[string][]int{}
+		for i, item := range byIdx {
+			if item != nil {
+				pending = append(pending, *item)
+				queues[item.URL] = append(queues[item.URL], i)
+			}
+		}
+		challenges := pending
+		if req.WaitForHuman && len(pending) > 0 {
+			challenges = waitForChallenges(c.Request.Context(), pending, req.HumanTimeoutMS, func(rctx context.Context, item ChallengeItem) bool {
+				q := queues[item.URL]
+				if len(q) == 0 {
+					return false
+				}
+				res, rerr := h.service.Scrape(rctx, item.URL, mode, opts)
+				if rerr != nil {
+					return false
+				}
+				results[q[0]] = buildItem(res)
+				queues[item.URL] = q[1:]
+				return true
+			})
+		}
+		body := gin.H{"results": results}
+		if len(challenges) > 0 {
+			body["challenges"] = challenges
+		}
+		c.JSON(http.StatusOK, body)
 		return
 	}
 
 	result, err := h.service.Scrape(c.Request.Context(), req.URL, mode, opts)
 	if err != nil {
+		if item, ok := challengeFromBlocked(req.URL, err); ok && req.WaitForHuman {
+			remaining := waitForChallenges(c.Request.Context(), []ChallengeItem{item}, req.HumanTimeoutMS, func(ctx context.Context, it ChallengeItem) bool {
+				res, rerr := h.service.Scrape(ctx, it.URL, mode, opts)
+				if rerr != nil {
+					return false
+				}
+				result = res
+				return true
+			})
+			if result != nil {
+				goto scrapeOK
+			}
+			logger.Log.Error("Scrape failed", "url", req.URL, "error", err)
+			body := scrapeErrorBody(err)
+			body["challenges"] = remaining
+			c.JSON(scrapeErrorStatus(err), body)
+			return
+		}
 		logger.Log.Error("Scrape failed", "url", req.URL, "error", err)
 		c.JSON(scrapeErrorStatus(err), scrapeErrorBody(err))
 		return
 	}
+scrapeOK:
 
 	// Extract title and word count for the summary
 	var title string

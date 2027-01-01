@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Michael-Obele/tomoshibi/internal/bridge"
 	"github.com/Michael-Obele/tomoshibi/internal/domain"
 	"github.com/Michael-Obele/tomoshibi/internal/search"
 	"github.com/gin-gonic/gin"
@@ -38,6 +39,10 @@ type SearchRequest struct {
 	// browser, which is the way the engines that block a datacenter address still
 	// answer. Anything else uses the configured chain.
 	Engine string `json:"engine,omitempty"`
+	// WaitForHuman polls a challenged browser tab and retries the search
+	// until the human clears it (see domain.ScrapeOptions).
+	WaitForHuman   bool `json:"wait_for_human,omitempty"`
+	HumanTimeoutMS int  `json:"human_timeout_ms,omitempty"`
 }
 
 type SearchResponse struct {
@@ -59,6 +64,30 @@ type SearchHandler struct {
 	browser search.Service
 	// pages fetches full scrape results for research composition.
 	pages PageFetcher
+	// bridge lists tabs still waiting on a human, for challenge responses.
+	bridge *bridge.Server
+}
+
+// WithBridgeServer wires the bridge server so awaiting-human responses can
+// list every tab that needs solving, not just the one that failed first.
+func WithBridgeServer(s *bridge.Server) HandlerOption {
+	return func(h *SearchHandler) { h.bridge = s }
+}
+
+// pendingItems snapshots the bridge's unsolved challenge tabs, if wired.
+func (h *SearchHandler) pendingItems() []ChallengeItem {
+	if h == nil || h.bridge == nil {
+		return nil
+	}
+	snap := h.bridge.PendingChallenges()
+	if len(snap) == 0 {
+		return nil
+	}
+	out := make([]ChallengeItem, 0, len(snap))
+	for _, p := range snap {
+		out = append(out, ChallengeItem{URL: p.URL, Origin: p.Origin, Markers: p.Markers, TabID: p.TabID})
+	}
+	return out
 }
 
 // HandlerOption configures optional SearchHandler dependencies.
@@ -179,6 +208,10 @@ type ResearchRequest struct {
 	PageTree      string `json:"page_tree"`
 	Motion        bool   `json:"motion"`
 	ScrollCollect bool   `json:"scroll_collect"`
+	// WaitForHuman polls challenged tabs (search step and page fan-out) and
+	// retries them until the human clears the checks.
+	WaitForHuman   bool `json:"wait_for_human,omitempty"`
+	HumanTimeoutMS int  `json:"human_timeout_ms,omitempty"`
 }
 
 // ResearchPage is one result of the fan-out: the page, or why it could not be
@@ -198,11 +231,14 @@ type ResearchPage struct {
 
 // ResearchResponse is one query, its SERP, and the pages behind it.
 type ResearchResponse struct {
-	Query     string          `json:"query"`
-	Results   []search.Result `json:"results"`
-	Pages     []ResearchPage  `json:"pages"`
-	Failures  []ResearchPage  `json:"failures"`
-	ElapsedMS int64           `json:"elapsed_ms"`
+	Query    string          `json:"query"`
+	Results  []search.Result `json:"results"`
+	Pages    []ResearchPage  `json:"pages"`
+	Failures []ResearchPage  `json:"failures"`
+	// Challenges lists every page whose tab still needs a human, so one
+	// response hands over the whole batch instead of the first failure.
+	Challenges []ChallengeItem `json:"challenges,omitempty"`
+	ElapsedMS  int64           `json:"elapsed_ms"`
 	// PaidAPIUsed is true when the paid search backend answered, so a caller can
 	// see what this query actually cost.
 	PaidAPIUsed bool `json:"paid_api_used"`
@@ -261,19 +297,63 @@ func (h *SearchHandler) Research(c *gin.Context) {
 	ctx := c.Request.Context()
 	started := time.Now()
 
-	results, _, err := h.search(ctx, search.SearchOptions{
+	searchOpts := search.SearchOptions{
 		Query: req.Query, Limit: req.Limit, BrowserEngine: engine,
-	})
+	}
+	results, _, err := h.search(ctx, searchOpts)
+	if err != nil && req.WaitForHuman && errors.Is(err, search.ErrBrowserChallenge) {
+		// The tab stays open: poll it and retry the search until the human
+		// clears the check, instead of failing the whole research run.
+		waitForChallenges(ctx, []ChallengeItem{{Engine: engine}}, req.HumanTimeoutMS, func(rctx context.Context, it ChallengeItem) bool {
+			r, _, rerr := h.search(rctx, searchOpts)
+			if rerr != nil {
+				return false
+			}
+			results = r
+			return true
+		})
+		if results != nil {
+			err = nil
+		}
+	}
 	if err != nil {
 		// The same mapper as /v1/search, so a challenge carries the same branchable
 		// code on both endpoints. A client that reads `code` must not have to know
 		// which of the two it called.
-		searchErrorResponse(c, err)
+		searchErrorResponse(c, err, h.pendingItems())
 		return
 	}
 
 	n := min(req.Pages, len(results))
 	pages := make([]ResearchPage, n)
+	errs := make([]error, n)
+	makeOpts := func() domain.ScrapeOptions {
+		opts := domain.ScrapeOptions{
+			Transport:      transport,
+			AllowBorrow:    true,
+			Summary:        req.Summary,
+			PageTree:       req.PageTree,
+			Motion:         req.Motion,
+			WaitForHuman:   req.WaitForHuman,
+			HumanTimeoutMS: req.HumanTimeoutMS,
+		}
+		if req.ScrollCollect {
+			opts.ScrollCollect = &domain.ScrollCollectOptions{}
+		}
+		return opts
+	}
+	buildPage := func(res *domain.ScrapeResult) ResearchPage {
+		return ResearchPage{
+			URL:        res.URL,
+			Title:      extractTitle(*res),
+			Markdown:   res.Markdown,
+			Summary:    res.Summary,
+			WordCount:  wordCount(res.Markdown),
+			Provenance: res.Provenance,
+			PageTree:   res.PageTree,
+			Motion:     res.Motion,
+		}
+	}
 	g, gctx := errgroup.WithContext(ctx)
 	// Three at a time: the bridge serialises runs anyway, and a larger fan-out
 	// only makes the anonymous lanes noisier.
@@ -281,38 +361,50 @@ func (h *SearchHandler) Research(c *gin.Context) {
 	for i := 0; i < n; i++ {
 		i := i
 		g.Go(func() error {
-			opts := domain.ScrapeOptions{
-				Transport:   transport,
-				AllowBorrow: true,
-				Summary:     req.Summary,
-				PageTree:    req.PageTree,
-				Motion:      req.Motion,
-			}
-			if req.ScrollCollect {
-				opts.ScrollCollect = &domain.ScrollCollectOptions{}
-			}
-			res, serr := h.pages.Scrape(gctx, results[i].URL, mode, opts)
+			res, serr := h.pages.Scrape(gctx, results[i].URL, mode, makeOpts())
 			if serr != nil {
+				errs[i] = serr
 				pages[i] = ResearchPage{URL: results[i].URL, Error: serr.Error()}
 				return nil
 			}
-			title := extractTitle(*res)
-			pages[i] = ResearchPage{
-				URL:        res.URL,
-				Title:      title,
-				Markdown:   res.Markdown,
-				Summary:    res.Summary,
-				WordCount:  wordCount(res.Markdown),
-				Provenance: res.Provenance,
-				PageTree:   res.PageTree,
-				Motion:     res.Motion,
-			}
+			pages[i] = buildPage(res)
 			return nil
 		})
 	}
 	if werr := g.Wait(); werr != nil && ctx.Err() != nil {
 		c.JSON(http.StatusRequestTimeout, gin.H{"error": ctx.Err().Error()})
 		return
+	}
+
+	// Every challenged page is listed at once; with wait_for_human the fan-out
+	// polls those tabs and retries them instead of returning gaps.
+	var pending []ChallengeItem
+	queues := map[string][]int{}
+	for i := range pages {
+		if errs[i] == nil {
+			continue
+		}
+		if item, ok := challengeFromBlocked(pages[i].URL, errs[i]); ok {
+			pending = append(pending, item)
+			queues[item.URL] = append(queues[item.URL], i)
+		}
+	}
+	challenges := pending
+	if req.WaitForHuman && len(pending) > 0 {
+		challenges = waitForChallenges(ctx, pending, req.HumanTimeoutMS, func(rctx context.Context, item ChallengeItem) bool {
+			q := queues[item.URL]
+			if len(q) == 0 {
+				return false
+			}
+			res, serr := h.pages.Scrape(rctx, item.URL, mode, makeOpts())
+			if serr != nil {
+				return false
+			}
+			pages[q[0]] = buildPage(res)
+			errs[q[0]] = nil
+			queues[item.URL] = q[1:]
+			return true
+		})
 	}
 
 	ok := make([]ResearchPage, 0, n)
@@ -337,6 +429,7 @@ func (h *SearchHandler) Research(c *gin.Context) {
 		Results:     results,
 		Pages:       ok,
 		Failures:    failed,
+		Challenges:  challenges,
 		ElapsedMS:   time.Since(started).Milliseconds(),
 		PaidAPIUsed: paid,
 	})
@@ -345,13 +438,17 @@ func (h *SearchHandler) Research(c *gin.Context) {
 // searchErrorResponse maps a search failure to a truthful status. A challenge
 // from an engine is an upstream refusal that needs a human in the open tab, which
 // is a 502 with a branchable code — not a 500, which would say our server broke.
-func searchErrorResponse(c *gin.Context, err error) {
+func searchErrorResponse(c *gin.Context, err error, challenges []ChallengeItem) {
 	if errors.Is(err, search.ErrBrowserChallenge) {
-		c.JSON(http.StatusBadGateway, gin.H{
+		body := gin.H{
 			"error": err.Error(),
 			"code":  "awaiting-human",
-			"hint":  "clear the check in the bridge tab, then retry the query",
-		})
+			"hint":  "clear the check in the bridge tab(s), then retry the query",
+		}
+		if len(challenges) > 0 {
+			body["challenges"] = challenges
+		}
+		c.JSON(http.StatusBadGateway, body)
 		return
 	}
 	c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -430,7 +527,7 @@ func (h *SearchHandler) Search(c *gin.Context) {
 		return
 	}
 
-	results, totalCount, err := h.search(c.Request.Context(), search.SearchOptions{
+	searchOpts := search.SearchOptions{
 		Query:          req.Query,
 		Offset:         req.Offset,
 		Limit:          req.Limit,
@@ -442,9 +539,24 @@ func (h *SearchHandler) Search(c *gin.Context) {
 		Category:       req.Category,
 		Rerank:         req.Rerank,
 		BrowserEngine:  engine,
-	})
+	}
+	results, totalCount, err := h.search(c.Request.Context(), searchOpts)
+	if err != nil && req.WaitForHuman && errors.Is(err, search.ErrBrowserChallenge) {
+		// Poll the open tab and retry until the human clears the check.
+		waitForChallenges(c.Request.Context(), []ChallengeItem{{Engine: engine}}, req.HumanTimeoutMS, func(rctx context.Context, it ChallengeItem) bool {
+			r, tc, rerr := h.search(rctx, searchOpts)
+			if rerr != nil {
+				return false
+			}
+			results, totalCount = r, tc
+			return true
+		})
+		if results != nil {
+			err = nil
+		}
+	}
 	if err != nil {
-		searchErrorResponse(c, err)
+		searchErrorResponse(c, err, h.pendingItems())
 		return
 	}
 

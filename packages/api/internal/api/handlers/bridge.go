@@ -38,8 +38,11 @@ type BridgeStatusView struct {
 	Port           string         `json:"port,omitempty"`
 	Paired         []BridgeDevice `json:"paired"`
 	AllowedOrigins []string       `json:"allowed_origins"`
-	PairingCode    string         `json:"pairing_code,omitempty"`
-	Hint           string         `json:"hint,omitempty"`
+	// PendingChallenges lists every tab waiting on a human to clear a bot
+	// check, so a batch failure can be handed over as one list.
+	PendingChallenges []bridge.PendingChallenge `json:"pending_challenges"`
+	PairingCode       string                    `json:"pairing_code,omitempty"`
+	Hint              string                    `json:"hint,omitempty"`
 }
 
 // BridgeHostsRequest is the body for allow/deny.
@@ -63,19 +66,25 @@ type BridgeUnpairRequest struct {
 func (h *BridgeHandler) Status(c *gin.Context) {
 	if h.server == nil {
 		c.JSON(http.StatusOK, BridgeStatusView{
-			Enabled:        false,
-			Paired:         []BridgeDevice{},
-			AllowedOrigins: []string{},
-			Hint:           "bridge is disabled on this API (no writable state dir); nothing to pair",
+			Enabled:           false,
+			Paired:            []BridgeDevice{},
+			AllowedOrigins:    []string{},
+			PendingChallenges: []bridge.PendingChallenge{},
+			Hint:              "bridge is disabled on this API (no writable state dir); nothing to pair",
 		})
 		return
 	}
 	st := h.server.State()
+	pending := h.server.PendingChallenges()
+	if pending == nil {
+		pending = []bridge.PendingChallenge{}
+	}
 	view := BridgeStatusView{
-		Enabled:        true,
-		Port:           st.Port(),
-		Paired:         bridgeDevices(st.Devices()),
-		AllowedOrigins: st.AllowedOrigins(),
+		Enabled:           true,
+		Port:              st.Port(),
+		Paired:            bridgeDevices(st.Devices()),
+		AllowedOrigins:    st.AllowedOrigins(),
+		PendingChallenges: pending,
 	}
 	if includeCode, _ := strconv.ParseBool(c.Query("code")); includeCode {
 		view.PairingCode = h.server.Code()

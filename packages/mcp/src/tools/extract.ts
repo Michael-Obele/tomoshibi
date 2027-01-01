@@ -5,6 +5,7 @@ import type {
   MultiScrapeParams,
   Provenance,
   ResearchParams,
+  ChallengeItem,
 } from "../client.js";
 import {
   composite,
@@ -208,6 +209,22 @@ const ExtractScrapeShape = v.object({
       v.description(
         "Whose network and session answer. `bridge` drives the browser you are signed into and needs NO recipe (just a paired extension and `tomoshibi bridge allow <host>`); `auto` tries static→dynamic first and only escalates into the browser for an allowed origin; `anonymous` is the default",
       ),
+    ),
+  ),
+  wait_for_human: v.optional(
+    v.pipe(
+      v.boolean(),
+      v.description(
+        "Bridge: if a tab hits a bot check, keep it open and poll+retry until the human clears it, instead of returning the challenge at once. The response lists every unsolved tab under `challenges` after the timeout",
+      ),
+    ),
+    false,
+  ),
+  human_timeout_ms: v.optional(
+    v.pipe(
+      v.number(),
+      v.minValue(0),
+      v.description("How long wait_for_human keeps polling challenged tabs (default 120000, max 600000)"),
     ),
   ),
   // The API takes an options object for each of these; the tool also accepts a
@@ -475,6 +492,30 @@ const ExtractMultiScrapeShape = v.object({
     ),
     true,
   ),
+  transport: v.optional(
+    v.pipe(
+      v.picklist(["anonymous", "bridge", "auto"]),
+      v.description(
+        "Whose network and session answer. `bridge` drives the browser you are signed into (paired extension + allowed origin); `auto` escalates only for allowed origins",
+      ),
+    ),
+  ),
+  wait_for_human: v.optional(
+    v.pipe(
+      v.boolean(),
+      v.description(
+        "Bridge: poll challenged tabs and retry them until the human clears every check, instead of returning partial results with a `challenges` list",
+      ),
+    ),
+    false,
+  ),
+  human_timeout_ms: v.optional(
+    v.pipe(
+      v.number(),
+      v.minValue(0),
+      v.description("How long wait_for_human keeps polling challenged tabs (default 120000, max 600000)"),
+    ),
+  ),
   render: v.optional(
     v.pipe(v.boolean(), v.description("Deprecated: behaves like mode=dynamic")),
     false,
@@ -566,6 +607,22 @@ const ExtractResearchShape = v.object({
       v.description(
         "How the pages are read. Default `auto`: anonymous engines first, escalate into your browser only for an allowed origin",
       ),
+    ),
+  ),
+  wait_for_human: v.optional(
+    v.pipe(
+      v.boolean(),
+      v.description(
+        "Bridge: if the search engine or any read page hits a bot check, keep those tabs open and poll+retry them until the human clears every check, so the research is not interrupted. Without it you get partial results plus a `challenges` list of every tab to solve",
+      ),
+    ),
+    false,
+  ),
+  human_timeout_ms: v.optional(
+    v.pipe(
+      v.number(),
+      v.minValue(0),
+      v.description("How long wait_for_human keeps polling challenged tabs (default 120000, max 600000)"),
     ),
   ),
 });
@@ -739,8 +796,9 @@ const EXTRACT_USAGE =
 
 /** Fields that may arrive as strings from untyped MCP clients. */
 const EXTRACT_SHAPE = {
-  numbers: ["max_images", "max_image_size_kb", "summary_sentences"],
+  numbers: ["max_images", "max_image_size_kb", "summary_sentences", "human_timeout_ms"],
   booleans: [
+    "wait_for_human",
     "screenshot",
     "images",
     "summary",
@@ -784,6 +842,27 @@ function renderProvenance(p: Provenance): string {
   // alone will not say so.
   if (!p.actions_failed?.length) return line;
   return `${line}\n**Action(s) skipped:** ${p.actions_failed.map((f) => `\`${f}\``).join(", ")}`;
+}
+
+/**
+ * The whole batch of tabs waiting on the human, in one block. Every tab
+ * stays open in the signed-in browser; solving them all and retrying (or
+ * wait_for_human, which polls and retries automatically) finishes the run.
+ */
+function renderChallenges(challenges: ChallengeItem[] | undefined): string[] {
+  if (!challenges?.length) return [];
+  const lines = [
+    "",
+    `## Needs you in your browser (${challenges.length} tab${challenges.length > 1 ? "s" : ""})`,
+    "",
+    "These tabs are open in your browser, waiting for you to clear the bot check. Solve them all, then retry the same call — or set `wait_for_human: true` to have tomoshi poll and finish automatically.",
+    "",
+  ];
+  for (const c of challenges) {
+    const bits = [c.engine ? `engine ${c.engine}` : null, c.markers?.length ? c.markers.join(", ") : null, c.tab_id ? `tab ${c.tab_id}` : null].filter(Boolean);
+    lines.push(`- ${c.url}${bits.length ? ` (${bits.join(" · ")})` : ""}`);
+  }
+  return lines;
 }
 
 export function createExtractHandler(client: TomoshiClient) {
@@ -964,6 +1043,7 @@ export function createExtractHandler(client: TomoshiClient) {
             lines.push(`- ${f.url}: ${f.error}`);
           }
         }
+        lines.push(...renderChallenges(result.challenges));
         return { content: [{ type: "text" as const, text: lines.join("\n") }] };
       }
 
@@ -1102,6 +1182,7 @@ export function createExtractHandler(client: TomoshiClient) {
           }
           lines.push("", "---", "");
         }
+        lines.push(...renderChallenges(result.challenges));
         return { content: [{ type: "text" as const, text: lines.join("\n") }] };
       }
 

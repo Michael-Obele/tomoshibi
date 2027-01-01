@@ -207,6 +207,13 @@ stop a runaway loop before it spends a real session.
 browser for an origin that is already allowed, so a working anonymous fetch is
 never turned into a refusal.
 
+Bot checks on the bridge lane never interrupt a batch: multi-scrape,
+research and browser search collect every challenged tab (left open in your
+browser) and return them together under `challenges`. Set
+`wait_for_human: true` (optional `human_timeout_ms`, default 120000) and the
+server polls those tabs and retries each one until you clear it.
+`GET /v1/bridge` also lists `pending_challenges` at any moment.
+
 The same controls exist over HTTP, so a client that is not on this machine (the
 MCP) can set the lane up without the CLI:
 

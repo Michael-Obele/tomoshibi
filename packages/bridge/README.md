@@ -32,6 +32,10 @@ answers `fetch` messages by driving a real tab and reading it back:
 A challenge page (Cloudflare, Turnstile, a login wall that needs credentials) stops the run as
 *awaiting-human*: the tab stays open, you clear it, and the next fetch
 proceeds. The bridge never solves a challenge and never types credentials.
+Batch runs (multi-scrape, research, browser search) collect every such tab
+instead of failing on the first: the response lists them all under
+`challenges`, they stay open for you to solve together, and with
+`wait_for_human` the server polls them and retries each until clear.
 
 ## What it will not do
 

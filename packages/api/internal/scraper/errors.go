@@ -37,8 +37,12 @@ func (e *StatusError) Unwrap() error {
 // Callers can surface it to a human, retry through another route, or hand it
 // to an optional solver addon — but they must never treat it as data.
 type BlockedError struct {
-	URL        string
-	Vendor     string
+	URL    string
+	Vendor string
+	// Markers are the detector hits behind this block (bridge lane). They
+	// travel separately from Vendor so batch callers can list every tab a
+	// human must solve without parsing prose.
+	Markers    []string
 	StatusCode int
 	// HTML is the challenge page as fetched. It is kept so an optional solver
 	// addon can inspect what it is dealing with; it is never returned to a

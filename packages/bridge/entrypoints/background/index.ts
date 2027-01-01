@@ -558,8 +558,9 @@ export default defineBackground(() => {
 
   async function runFetch(req: WallsFetchRequest) {
     const started = Date.now();
+    let fetchTabId = 0;
     const reply = (extra: Partial<FetchResult>) =>
-      send({ type: 'fetch.result', id: req.id, ms: Date.now() - started, ...extra });
+      send({ type: 'fetch.result', id: req.id, ms: Date.now() - started, tab_id: fetchTabId || undefined, ...extra });
     const isCancelled = () => cancelled.has(req.id);
 
     try {
@@ -580,6 +581,7 @@ export default defineBackground(() => {
       const io: IO = req.io === 'turbo' ? 'turbo' : 'scripting';
       const origin = new URL(req.url).origin;
       const tabId = await tabFor(req.url, req.timeout_ms);
+      fetchTabId = tabId;
       if (isCancelled()) {
         reply({ status: 'error', message: 'cancelled' });
         return;

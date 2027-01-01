@@ -115,6 +115,9 @@ export interface ScrapeParams {
    * browser for an allowed origin).
    */
   transport?: "anonymous" | "bridge" | "auto";
+  /** Poll challenged bridge tabs and retry until the human clears them. */
+  wait_for_human?: boolean;
+  human_timeout_ms?: number;
   /** Wait until the page stops moving instead of sleeping a guessed duration.
    * `true` is shorthand for the defaults. */
   settle?: boolean | { quiet_ms?: number; max_ms?: number; poll_ms?: number };
@@ -168,6 +171,8 @@ export interface ResearchParams {
   engine?: string;
   transport?: "anonymous" | "bridge" | "auto";
   mode?: string;
+  wait_for_human?: boolean;
+  human_timeout_ms?: number;
   summary?: boolean;
   page_tree?: "dom" | "ax" | "both";
   motion?: boolean;
@@ -186,11 +191,21 @@ export interface ResearchPage {
   error?: string;
 }
 
+/** One tab waiting on a human to clear a bot check in their browser. */
+export interface ChallengeItem {
+  url: string;
+  origin?: string;
+  markers?: string[];
+  tab_id?: number;
+  engine?: string;
+}
+
 export interface ResearchResult {
   query: string;
   results: { title: string; url: string; description?: string; engine?: string }[];
   pages: ResearchPage[];
   failures: ResearchPage[];
+  challenges?: ChallengeItem[];
   elapsed_ms: number;
   paid_api_used: boolean;
 }
@@ -289,6 +304,9 @@ export interface MultiScrapeParams {
   capture_network?: boolean;
   /** Serve through an installed recipe by id (applies to every URL). */
   recipe?: string;
+  transport?: "anonymous" | "bridge" | "auto";
+  wait_for_human?: boolean;
+  human_timeout_ms?: number;
   /** @deprecated Use `mode: "dynamic"` instead. */
   render?: boolean;
 }
@@ -314,6 +332,7 @@ export interface MultiScrapeItem {
 
 export interface MultiScrapeResponse {
   results: MultiScrapeItem[];
+  challenges?: ChallengeItem[];
 }
 
 // ---------------------------------------------------------------------------
@@ -391,6 +410,8 @@ export interface SearchParams {
    * the way an engine that blocks a datacenter address still answers.
    */
   engine?: string;
+  wait_for_human?: boolean;
+  human_timeout_ms?: number;
 }
 
 export interface SearchResult {

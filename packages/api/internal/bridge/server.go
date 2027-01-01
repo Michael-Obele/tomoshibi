@@ -28,6 +28,8 @@ type Server struct {
 	log      *slog.Logger
 	peers    *PeerPolicy
 	launcher *BrowserLauncher
+	// challenges is every tab left open for a human to clear a bot check in.
+	challenges *pendingRegistry
 
 	mu      sync.Mutex
 	conn    *client
@@ -69,6 +71,16 @@ func WithBrowserLauncher(l *BrowserLauncher) Option {
 	return func(s *Server) { s.launcher = l }
 }
 
+// PendingChallenges lists every tab currently waiting on a human to clear a
+// bot check, oldest first. A batch run reads this to tell the user the whole
+// list at once instead of failing on the first tab.
+func (s *Server) PendingChallenges() []PendingChallenge {
+	if s == nil || s.challenges == nil {
+		return nil
+	}
+	return s.challenges.snapshot()
+}
+
 // AllowsOrigin reports whether the bridge may drive an origin without a recipe.
 // The transport asks this before it touches the browser: the allowlist is what
 // replaced the recipe as the borrow lane's gate.
@@ -106,11 +118,12 @@ func NewServer(state *State, logger *slog.Logger, opts ...Option) *Server {
 		logger = slog.Default()
 	}
 	s := &Server{
-		state:    state,
-		log:      logger,
-		pending:  map[string]chan Message{},
-		caps:     map[int]*tabCapture{},
-		handoffs: map[string]chan HandoffReply{},
+		state:      state,
+		log:        logger,
+		pending:    map[string]chan Message{},
+		challenges: newPendingRegistry(),
+		caps:       map[int]*tabCapture{},
+		handoffs:   map[string]chan HandoffReply{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -281,7 +294,14 @@ func (s *Server) Fetch(ctx context.Context, req FetchRequest) (FetchResult, erro
 			Text: msg.Text, HTML: msg.HTML, HTMLTruncated: msg.HTMLTruncated,
 			ScreenshotB64: msg.ScreenshotB64, Markers: msg.Markers,
 			ActionsRun: msg.ActionsRun, IO: msg.IO, HTTPStatus: msg.HTTPStatus,
-			Error: msg.Message, Ms: time.Since(start).Milliseconds(),
+			Error: msg.Message, Ms: time.Since(start).Milliseconds(), TabID: msg.TabID,
+		}
+		// Track unsolved tabs so a batch can list them all for the human, and
+		// forget one as soon as the same URL reads clean.
+		if res.Status == "ok" {
+			s.challenges.clear(req.URL)
+		} else if res.Status == "awaiting-human" || len(res.Markers) > 0 {
+			s.challenges.record(req.URL, res)
 		}
 		s.auditFetch(req, res, "")
 		return res, nil

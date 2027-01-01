@@ -137,6 +137,7 @@ export interface FetchResult {
   screenshot_b64?: string;
   markers?: string[];
   actions_run?: ActionResult[];
+  tab_id?: number;
   io?: IO;
   http_status?: number;
   error?: string;

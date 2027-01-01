@@ -562,7 +562,7 @@ func New(opts Options) (*App, error) {
 	browserSvc := browserSearchRung(bridgeTransport)
 	hybrid := search.NewHybridServiceWithLadder(recorder, nativeSvc, browserSvc, cfg.Brave.APIKey, cfg.Search.SearXNGEndpoint, stealthFetcher)
 	searchSvc := search.NewCachedService(hybrid, redisClient)
-	searchHandler := handlers.NewSearchHandler(searchSvc, handlers.WithScraper(a.scraperService), handlers.WithBrowserSearch(browserSvc), handlers.WithPageFetcher(a.scraperService))
+	searchHandler := handlers.NewSearchHandler(searchSvc, handlers.WithScraper(a.scraperService), handlers.WithBrowserSearch(browserSvc), handlers.WithPageFetcher(a.scraperService), handlers.WithBridgeServer(a.bridgeServer))
 
 	// Compat also needs nativeSvc, as today: its handler dereferences the
 	// reporter on every search, so a nil native service must not listen.

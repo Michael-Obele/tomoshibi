@@ -279,10 +279,10 @@ func (t *BridgeTransport) Scrape(ctx context.Context, rawURL string, rec *recipe
 	switch res.Status {
 	case "ok":
 	case "awaiting-human":
-		return nil, &BlockedError{URL: rawURL, Vendor: "bridge-handoff", HTML: res.Text,
+		return nil, &BlockedError{URL: rawURL, Vendor: "bridge-handoff", Markers: res.Markers, HTML: res.Text,
 			Err: fmt.Errorf("the browser needs you: solve the check in the open tab, then retry (markers: %s)", strings.Join(res.Markers, ", "))}
 	case "blocked":
-		return nil, &BlockedError{URL: rawURL, Vendor: strings.Join(res.Markers, ","), HTML: res.Text,
+		return nil, &BlockedError{URL: rawURL, Vendor: strings.Join(res.Markers, ","), Markers: res.Markers, HTML: res.Text,
 			Err: fmt.Errorf("the site served a challenge page (%s)", strings.Join(res.Markers, ", "))}
 	case "paused":
 		return nil, fmt.Errorf("%s: the bridge is paused in the extension popup; unpause it and retry", label)
@@ -298,7 +298,7 @@ func (t *BridgeTransport) Scrape(ctx context.Context, rawURL string, rec *recipe
 	// itself, and the borrow lane must not be the one place that returns it as
 	// content.
 	if ch := detectChallenge([]byte(res.HTML), http.StatusOK); ch != nil {
-		return nil, &BlockedError{URL: rawURL, Vendor: ch.Vendor, HTML: res.HTML,
+		return nil, &BlockedError{URL: rawURL, Vendor: ch.Vendor, Markers: []string{ch.Vendor}, HTML: res.HTML,
 			Err: fmt.Errorf("the site served a %s challenge to the browser", ch.Vendor)}
 	}
 

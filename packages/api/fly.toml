@@ -29,7 +29,8 @@ kill_timeout = '25s'
   SERVER_MODE = 'release'
   SERVER_PORT = '8080'
 # 512MB failed both engines on Fly (obscura spawn exit 1, chromium timeout);
-# 1024MB works. Testing 768MB obscura-only (no Chromium constructed) here.
+# 768MB obscura-only verified (dynamic scrape engine=obscura). This is the
+# low-memory shape: Chromium is never constructed on this machine.
   DYNAMIC_ENGINE = 'obscura'
   DYNAMIC_NO_CHROMIUM = 'true'
 

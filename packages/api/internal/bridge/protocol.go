@@ -175,6 +175,7 @@ type FetchResult struct {
 	ScreenshotB64 string         `json:"screenshot_b64,omitempty"`
 	Markers       []string       `json:"markers,omitempty"`
 	ActionsRun    []ActionResult `json:"actions_run,omitempty"`
+	TabID         int            `json:"tab_id,omitempty"`
 	IO            string         `json:"io,omitempty"`
 	HTTPStatus    int            `json:"http_status,omitempty"`
 	Error         string         `json:"error,omitempty"`

@@ -115,6 +115,22 @@ const DiscoverSearchShape = v.object({
       ),
     ),
   ),
+  wait_for_human: v.optional(
+    v.pipe(
+      v.boolean(),
+      v.description(
+        "Browser engines only: if the engine tab hits a bot check, keep it open and poll+retry until the human clears it, instead of failing the search. On timeout the error lists every tab waiting under `challenges`",
+      ),
+    ),
+    false,
+  ),
+  human_timeout_ms: v.optional(
+    v.pipe(
+      v.number(),
+      v.minValue(0),
+      v.description("How long wait_for_human keeps polling the challenged tab (default 120000, max 600000)"),
+    ),
+  ),
 });
 
 // ── map ────────────────────────────────────────────────────────────────
@@ -370,8 +386,8 @@ const DISCOVER_USAGE =
 
 /** Fields that may arrive as strings from untyped MCP clients. */
 const DISCOVER_SHAPE = {
-  numbers: ["limit", "offset", "maxDepth", "maxAge"],
-  booleans: ["rerank", "render", "screenshot", "images"],
+  numbers: ["limit", "offset", "maxDepth", "maxAge", "human_timeout_ms"],
+  booleans: ["rerank", "render", "screenshot", "images", "wait_for_human"],
   json: [
     "include_paths",
     "exclude_paths",
