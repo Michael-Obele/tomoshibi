@@ -28,10 +28,10 @@ kill_timeout = '25s'
   LOG_LEVEL = 'info'
   SERVER_MODE = 'release'
   SERVER_PORT = '8080'
-# At 512MB both engines failed dynamic scrapes on Fly (obscura spawn exit 1,
-# chromium navigation timeout); 1024MB fixed Chromium. Testing obscura here.
+# 512MB failed both engines on Fly (obscura spawn exit 1, chromium timeout);
+# 1024MB works. Testing 768MB obscura-only (no Chromium constructed) here.
   DYNAMIC_ENGINE = 'obscura'
-  DYNAMIC_NO_CHROMIUM = 'false'
+  DYNAMIC_NO_CHROMIUM = 'true'
 
 [http_service]
   internal_port = 8080
@@ -45,4 +45,4 @@ kill_timeout = '25s'
 [[vm]]
   cpu_kind = 'shared'
   cpus = 1
-  memory_mb = 1024
+  memory_mb = 768
