@@ -119,7 +119,7 @@ type AppConfig struct {
 	// RateLimitRPM caps requests per client per minute (0 = unlimited).
 	RateLimitRPM int `mapstructure:"rate_limit_rpm"`
 
-	// DynamicEngine selects the dynamic browser backend ("chromium" or "bridge").
+	// DynamicEngine selects the dynamic browser backend ("chromium" or "obscura").
 	DynamicEngine string `mapstructure:"dynamic_engine"`
 	// DynamicCDPURL attaches to an existing CDP endpoint instead of launching Chrome.
 	DynamicCDPURL string `mapstructure:"dynamic_cdp_url"`
