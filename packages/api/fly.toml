@@ -28,10 +28,9 @@ kill_timeout = '25s'
   LOG_LEVEL = 'info'
   SERVER_MODE = 'release'
   SERVER_PORT = '8080'
-# Obscura spawn-child exits 1 under Fly's runtime (works in local Docker), and
-# its 15s readiness wait starves Chromium warm-up at 512MB. Chromium primary
-# here until the spawn issue is understood; laptop keeps both engines.
-  DYNAMIC_ENGINE = 'chromium'
+# At 512MB both engines failed dynamic scrapes on Fly (obscura spawn exit 1,
+# chromium navigation timeout); 1024MB fixed Chromium. Testing obscura here.
+  DYNAMIC_ENGINE = 'obscura'
   DYNAMIC_NO_CHROMIUM = 'false'
 
 [http_service]
