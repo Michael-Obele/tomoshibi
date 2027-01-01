@@ -28,10 +28,10 @@ kill_timeout = '25s'
   LOG_LEVEL = 'info'
   SERVER_MODE = 'release'
   SERVER_PORT = '8080'
-# Fly tries Obscura stealth first (spawn-child via DYNAMIC_BIN baked in image).
-# The child exits 1 under Fly's runtime while working in local Docker, so
-# Chromium fallback serves dynamic scrapes until that spawn issue is resolved.
-  DYNAMIC_ENGINE = 'obscura'
+# Obscura spawn-child exits 1 under Fly's runtime (works in local Docker), and
+# its 15s readiness wait starves Chromium warm-up at 512MB. Chromium primary
+# here until the spawn issue is understood; laptop keeps both engines.
+  DYNAMIC_ENGINE = 'chromium'
   DYNAMIC_NO_CHROMIUM = 'false'
 
 [http_service]
