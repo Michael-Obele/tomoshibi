@@ -422,11 +422,13 @@ func New(opts Options) (*App, error) {
 
 	if useRemote {
 		remoteURL := cfg.App.DynamicCDPURL
+		spawnFailed := false
 		if remoteURL == "" && synthetic {
 			if bin := os.Getenv("DYNAMIC_BIN"); bin != "" {
 				if st, err := os.Stat(bin); err == nil && !st.IsDir() {
 					cmd, err := spawnDynamicEngine(context.Background(), bin, engineName)
 					if err != nil {
+						spawnFailed = true
 						logger.Log.Error("Dynamic engine child failed to become ready", "bin", bin,
 							"engine", engineName, "error", err)
 					} else {
@@ -435,28 +437,35 @@ func New(opts Options) (*App, error) {
 						logger.Log.Info("Dynamic engine child ready", "bin", bin, "engine", engineName)
 					}
 				} else {
+					spawnFailed = true
 					logger.Log.Error("Dynamic engine binary missing", "bin", bin, "engine", engineName,
 						"error", err)
 				}
 			}
 		}
-		if remoteURL == "" {
-			remoteURL = "ws://127.0.0.1:9222/devtools/browser"
-			if noChromium && synthetic {
-				logger.Log.Error("dynamic rendering unavailable: no DYNAMIC_CDP_URL, DYNAMIC_BIN unset or unreadable")
-			}
-		}
-		remote := scraper.NewChromedpScraperWithEngine(cfg.App.ChromeRecycleAfter, cfg.App.ScreenshotMaxHeight, remoteURL, engineName)
-		remote.ConsentMode = cfg.App.ConsentMode
-		a.remoteScraper = remote
-		if chromedpScraper != nil {
-			dynScraper = scraper.NewFallbackScraper(remote, chromedpScraper)
-			logger.Log.Info("Dynamic engine fallback enabled", "engine", engineName, "cdp", remoteURL,
-				"consent", cfg.App.ConsentMode)
+		if remoteURL == "" && spawnFailed && chromedpScraper != nil {
+			// A dead remote would fail every scrape first; go straight to Chromium.
+			logger.Log.Warn("Dynamic engine unavailable, using Chromium", "engine", engineName)
+			dynScraper = chromedpScraper
 		} else {
-			dynScraper = remote
-			logger.Log.Info("Dynamic engine enabled without Chromium fallback", "engine", engineName,
-				"cdp", remoteURL, "consent", cfg.App.ConsentMode)
+			if remoteURL == "" {
+				remoteURL = "ws://127.0.0.1:9222/devtools/browser"
+				if noChromium && synthetic {
+					logger.Log.Error("dynamic rendering unavailable: no DYNAMIC_CDP_URL, DYNAMIC_BIN unset or unreadable")
+				}
+			}
+			remote := scraper.NewChromedpScraperWithEngine(cfg.App.ChromeRecycleAfter, cfg.App.ScreenshotMaxHeight, remoteURL, engineName)
+			remote.ConsentMode = cfg.App.ConsentMode
+			a.remoteScraper = remote
+			if chromedpScraper != nil {
+				dynScraper = scraper.NewFallbackScraper(remote, chromedpScraper)
+				logger.Log.Info("Dynamic engine fallback enabled", "engine", engineName, "cdp", remoteURL,
+					"consent", cfg.App.ConsentMode)
+			} else {
+				dynScraper = remote
+				logger.Log.Info("Dynamic engine enabled without Chromium fallback", "engine", engineName,
+					"cdp", remoteURL, "consent", cfg.App.ConsentMode)
+			}
 		}
 	} else if opts.EnableChromedp && noChromium {
 		logger.Log.Error("dynamic rendering unavailable: DYNAMIC_NO_CHROMIUM without synthetic engine or CDP URL")
