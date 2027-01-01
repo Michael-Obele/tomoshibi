@@ -1,9 +1,10 @@
 # Tomoshibi — API stack (api + redis; searxng opt-in)
-# Ports 7431/7434/7435 — uncommon block to avoid clashing with 3000/8000/8080.
-#   7431 api  ·  7434 redis  ·  7435 searxng (profile: searxng)
+# Ports 7431/7434/7435/7447 — uncommon block to avoid clashing with 3000/8000/8080.
+#   7431 api  ·  7434 redis  ·  7435 searxng (profile: searxng)  ·  7447 obscura (profile: obscura)
 # (mcp/web run via npm/npx or per-package compose, not here)
 # Run stack:       docker compose up -d
 # With SearXNG:    docker compose --profile searxng up -d
+# With Obscura:    docker compose --profile obscura up -d
 # API only:        docker compose up -d api redis
 
 # Tomoshibi runs as a MONOLITH: the `api` service embeds the Asynq worker
@@ -107,6 +108,24 @@ services:
       - ./packages/api/deploy/searxng/limiter.toml:/etc/searxng/limiter.toml:ro
       - searxng_data:/var/cache/searxng
     restart: unless-stopped
+
+  # Opt-in CDP browser for DYNAMIC_ENGINE=obscura. Laptop both-run:
+  # `docker compose --profile obscura up` exposes the stealth CDP on
+  # ws://127.0.0.1:7447/devtools/browser (Authorization: Bearer <token> required
+  # because the container listens on 0.0.0.0); leave DYNAMIC_NO_CHROMIUM unset
+  # for Chromium fallback. chromedp has no header hook, so for DYNAMIC_CDP_URL
+  # run `obscura serve --stealth` on loopback (or use Fly's spawn-child mode).
+  # Built from ./packages/api (same image as api) so the stealth binary is present —
+  # the official h4ckf0r0day/obscura Docker image is a NON-stealth build.
+  obscura:
+    profiles: ["obscura"]
+    build: ./packages/api
+    environment:
+      # Obscura refuses --host 0.0.0.0 without a >=32-byte CDP token; loopback-only publish.
+      - OBSCURA_CDP_TOKEN=local-dev-obscura-token-0123456789abcdef
+    ports:
+      - "127.0.0.1:7447:9222"
+    command: ["/usr/local/bin/obscura", "serve", "--host", "0.0.0.0", "--port", "9222", "--stealth"]
 
 volumes:
   redis_data:

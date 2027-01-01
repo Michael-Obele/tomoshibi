@@ -118,6 +118,13 @@ type AppConfig struct {
 
 	// RateLimitRPM caps requests per client per minute (0 = unlimited).
 	RateLimitRPM int `mapstructure:"rate_limit_rpm"`
+
+	// DynamicEngine selects the dynamic browser backend ("chromium" or "bridge").
+	DynamicEngine string `mapstructure:"dynamic_engine"`
+	// DynamicCDPURL attaches to an existing CDP endpoint instead of launching Chrome.
+	DynamicCDPURL string `mapstructure:"dynamic_cdp_url"`
+	// ConsentMode controls cookie-banner handling in dynamic scrapes ("accept").
+	ConsentMode string `mapstructure:"consent_mode"`
 }
 
 type RedisConfig struct {
@@ -153,6 +160,9 @@ func Load() (*Config, error) {
 	v.SetDefault("app.screenshot_max_height", 16384)
 	v.SetDefault("app.api_keys", "")
 	v.SetDefault("app.rate_limit_rpm", 0)
+	v.SetDefault("app.dynamic_engine", "chromium")
+	v.SetDefault("app.dynamic_cdp_url", "")
+	v.SetDefault("app.consent_mode", "accept")
 	v.SetDefault("redis.url", "")
 	v.SetDefault("redis.host", "")
 	v.SetDefault("redis.port", "")
@@ -204,6 +214,9 @@ func Load() (*Config, error) {
 	v.BindEnv("app.loglevel", "APP_LOGLEVEL", "LOG_LEVEL")
 	v.BindEnv("app.api_keys", "APP_API_KEYS", "API_KEYS")
 	v.BindEnv("app.rate_limit_rpm", "APP_RATE_LIMIT_RPM", "RATE_LIMIT_RPM")
+	v.BindEnv("app.dynamic_engine", "DYNAMIC_ENGINE")
+	v.BindEnv("app.dynamic_cdp_url", "DYNAMIC_CDP_URL")
+	v.BindEnv("app.consent_mode", "CONSENT_MODE")
 
 	// Render injects PORT; Tomoshibi reads SERVER_PORT — accept either.
 	v.BindEnv("server.port", "SERVER_PORT", "PORT")

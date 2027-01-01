@@ -29,7 +29,7 @@ answers `fetch` messages by driving a real tab and reading it back:
   API owns the session; the extension relays it. Scripting by default, turbo for
   the CDP-only powers.
 
-A challenge page (Cloudflare, Turnstile, a login wall) stops the run as
+A challenge page (Cloudflare, Turnstile, a login wall that needs credentials) stops the run as
 *awaiting-human*: the tab stays open, you clear it, and the next fetch
 proceeds. The bridge never solves a challenge and never types credentials.
 
@@ -37,7 +37,7 @@ proceeds. The bridge never solves a challenge and never types credentials.
 
 - No cookie access: `cookies`, `webRequest` and `nativeMessaging` are not in
   either manifest, and `bun test/e2e-protocol.ts` asserts they stay out.
-- No credential typing, ever.
+- No credential typing, ever. Fetches auto-dismiss cookie, terms, age and login walls a person can clear with one click (accept-all cookies, guest continue, age affirmation), but never solve challenges or type credentials: a wall that needs data or credentials returns `awaiting-human`.
 - No proxy rotation, no account pools, no solver.
 - No reading tabs it was not asked about; one pinned tab per origin, opened on
   demand.

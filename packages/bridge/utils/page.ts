@@ -1043,3 +1043,230 @@ export function removeHandoffCard(handoffId: string) {
   }
   return true;
 }
+
+/**
+ * handleWallsPage dismisses non-credential walls and returns codes only — never
+ * page text, and never a typed value. Anything that needs data (a birth date, a
+ * password) is reported for handoff instead.
+ */
+export function handleWallsPage(): { cookie?: string; terms?: boolean; age?: string; login?: string } {
+  try {
+    const out: { cookie?: string; terms?: boolean; age?: string; login?: string } = {};
+
+    const norm = (s: string | null | undefined) =>
+      String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+    const visible = (el: Element): boolean => {
+      let cur: Element | null = el;
+      while (cur && cur.nodeType === 1) {
+        let cs: CSSStyleDeclaration;
+        try {
+          cs = getComputedStyle(cur);
+        } catch {
+          return true;
+        }
+        if (
+          cs.display === 'none' ||
+          cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse' ||
+          (cs.opacity !== '' && Number(cs.opacity) === 0)
+        ) {
+          return false;
+        }
+        cur = cur.parentElement;
+      }
+      const he = el as HTMLElement;
+      // A layout-less DOM leaves offsetParent undefined; style checks are all it has.
+      if (he.offsetParent === undefined) return true;
+      try {
+        if (he.offsetParent !== null) return true;
+        return typeof he.getClientRects === 'function' && he.getClientRects().length > 0;
+      } catch {
+        return true;
+      }
+    };
+
+    const click = (el: Element): boolean => {
+      try {
+        (el as HTMLElement).scrollIntoView?.({ block: 'center' });
+      } catch {
+        /* no layout engine or detached node */
+      }
+      try {
+        (el as HTMLElement).click();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const controls = (): Element[] =>
+      Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(visible);
+
+    const textOf = (el: Element) => norm(el.textContent || el.getAttribute('aria-label'));
+
+    const firstByText = (list: Element[], words: readonly string[]): Element | null => {
+      for (const word of words) {
+        const hit = list.find((el) => textOf(el) === word);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    // Known CMP ids first; a reject-only banner still gets an explicit code.
+    const cmpAccept = [
+      '#onetrust-accept-btn-handler',
+      '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+    ];
+    const cmpReject = [
+      '#onetrust-reject-all-handler',
+      '#CybotCookiebotDialogBodyLevelButtonLevelOptinDeclineAll',
+      '#CybotCookiebotDialogBodyButtonDecline',
+    ];
+    let cookieEl: Element | null = null;
+    let cookieCode = 'accepted';
+    for (const sel of cmpAccept) {
+      const el = document.querySelector(sel);
+      if (el && visible(el)) {
+        cookieEl = el;
+        break;
+      }
+    }
+    if (!cookieEl) {
+      for (const sel of cmpReject) {
+        const el = document.querySelector(sel);
+        if (el && visible(el)) {
+          cookieEl = el;
+          cookieCode = 'rejected';
+          break;
+        }
+      }
+    }
+    if (!cookieEl) {
+      const acceptWords = [
+        'accept all', 'allow all', 'accept', 'agree', 'i agree', 'ok', 'got it', 'allow cookies',
+      ];
+      cookieEl = firstByText(controls(), acceptWords);
+    }
+    if (cookieEl && click(cookieEl)) out.cookie = cookieCode;
+
+    // Age gate: affirm only when no date-of-birth field needs real data.
+    const body = document.body as (HTMLElement & { innerText?: string }) | null;
+    const bodyText = body
+      ? (typeof body.innerText === 'string' ? body.innerText : body.textContent || '')
+      : '';
+    if (
+      /i am (18|over 18|of legal age)|are you (18|over)|age (verification|gate)|confirm your age/i.test(
+        bodyText,
+      )
+    ) {
+      const dobInput = Array.from(document.querySelectorAll('input')).some((el) => {
+        const type = String(el.getAttribute('type') || '').toLowerCase();
+        const attrs = `${el.getAttribute('name') || ''} ${el.id || ''} ${el.getAttribute('placeholder') || ''}`;
+        return (
+          (type === 'date' || /dob|birth|age|mm\s*\/|dd\s*\//i.test(attrs)) && visible(el)
+        );
+      });
+      if (dobInput) {
+        out.age = 'needs-data';
+      } else {
+        const affirmWords = [
+          'i am 18+', "i'm 18", 'i am over 18', 'enter', 'continue', 'yes', 'i confirm',
+        ];
+        const ctrls = controls();
+        const hit =
+          firstByText(ctrls, affirmWords) ||
+          ctrls.find((el) => /^(i am 18|i'?m 18|i am over 18|i am of legal age)/i.test(textOf(el))) ||
+          null;
+        if (hit && click(hit)) out.age = 'affirmed';
+      }
+    }
+
+    const isGate = (el: Element): boolean => {
+      if (el.getAttribute('role') === 'dialog' || el.tagName === 'DIALOG') return true;
+      let cs: CSSStyleDeclaration;
+      try {
+        cs = getComputedStyle(el);
+      } catch {
+        return false;
+      }
+      if (cs.position !== 'fixed' && cs.position !== 'absolute') return false;
+      let r: DOMRect | null = null;
+      try {
+        r = el.getBoundingClientRect();
+      } catch {
+        r = null;
+      }
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      if (r && vw > 0 && vh > 0 && r.left <= 1 && r.top <= 1 && r.right >= vw - 1 && r.bottom >= vh - 1) {
+        return true;
+      }
+      if (r && vw > 0 && r.width >= vw * 0.8 && r.height > 0) return true;
+      // getComputedStyle does not resolve shorthands in every DOM; check inline too.
+      const st = (el as HTMLElement).style;
+      if (st) {
+        const inset0 =
+          ((st.top === '0px' || st.top === '0') &&
+            (st.left === '0px' || st.left === '0') &&
+            (st.right === '0px' || st.right === '0') &&
+            (st.bottom === '0px' || st.bottom === '0')) ||
+          norm(st.inset) === '0';
+        if (inset0) return true;
+        const w = st.width || '';
+        const pct = parseFloat(w);
+        if (w.endsWith('%') && pct >= 80) return true;
+        if (vw > 0 && pct >= vw * 0.8) return true;
+      }
+      const cw = parseFloat(cs.width || '0');
+      return vw > 0 && cw >= vw * 0.8;
+    };
+
+    const all = Array.from(document.querySelectorAll('*')).slice(0, 3000);
+    const gates = all.filter((el) => visible(el) && isGate(el));
+
+    // Terms: only an agree control inside a dialog or viewport-covering overlay.
+    const agreeWords = [
+      'accept terms', 'agree to the terms', 'i agree', 'accept & continue', 'accept and continue',
+    ];
+    for (const gate of gates) {
+      const agree = firstByText(
+        Array.from(gate.querySelectorAll('button, a, [role="button"]')).filter(visible),
+        agreeWords,
+      );
+      if (agree && click(agree)) {
+        out.terms = true;
+        break;
+      }
+    }
+
+    // Login wall: dismiss if a close/guest control exists, otherwise hand off.
+    const closeEl = gates
+      .filter((g) => g.getAttribute('role') === 'dialog' || g.tagName === 'DIALOG')
+      .flatMap((g) => Array.from(g.querySelectorAll('button')).filter(visible))
+      .find((b) => /close|cancel/i.test(b.getAttribute('aria-label') || ''));
+    const guestWords = [
+      'continue as guest', 'browse as guest', 'skip for now', 'maybe later',
+      'not now', 'no thanks', 'continue without an account',
+    ];
+    const dismiss = closeEl || firstByText(controls(), guestWords);
+    if (dismiss && click(dismiss)) {
+      out.login = 'dismissed';
+    } else if (!dismiss) {
+      const pwd = Array.from(document.querySelectorAll('input')).some(
+        (el) => String(el.getAttribute('type') || '').toLowerCase() === 'password' && visible(el),
+      );
+      const emailAndField = gates.some((g) => {
+        const email = g.querySelector(
+          'input[type="email"], input[name*="email"], input[id*="email"], input[placeholder*="email"]',
+        );
+        return !!email && g.querySelectorAll('input').length >= 2 && visible(g);
+      });
+      if (pwd || emailAndField) out.login = 'needs-credentials';
+    }
+    return out;
+  } catch {
+    // Injected into arbitrary pages; a page exception must never propagate.
+    return {};
+  }
+}

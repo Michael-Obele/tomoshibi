@@ -41,6 +41,7 @@ import {
   fillTarget,
   focusTarget,
   handoffCard,
+  handleWallsPage,
   pageInfo,
   pageMotion,
   pageTreeDom,
@@ -66,6 +67,21 @@ import {
 // scripting actions work everywhere, and the CDP-only frames report their own
 // refusal on a browser without `debugger`.
 const FEATURES = ['settle', 'scroll_collect', 'page_tree', 'motion', 'control'];
+
+// auto_walls is set by the Go fetch lane; protocol.ts has not declared it yet.
+type WallsFetchRequest = FetchRequest & { auto_walls?: boolean };
+
+// Unresolved walls use the same awaiting-human path as challenge markers, but
+// name what actually needs the human (not a bot challenge).
+const WALL_LOGIN_MARKER = 'login-wall';
+const WALL_AGE_MARKER = 'age-wall';
+
+interface WallsResult {
+  cookie?: string;
+  terms?: boolean;
+  age?: string;
+  login?: string;
+}
 
 // Page read caps. The server's frame limit has to hold HTML, text, tree and the
 // image at once, so one place decides how much of a page comes back.
@@ -540,7 +556,7 @@ export default defineBackground(() => {
 
   // -------------------------------------------------------------- fetch run
 
-  async function runFetch(req: FetchRequest) {
+  async function runFetch(req: WallsFetchRequest) {
     const started = Date.now();
     const reply = (extra: Partial<FetchResult>) =>
       send({ type: 'fetch.result', id: req.id, ms: Date.now() - started, ...extra });
@@ -661,12 +677,51 @@ export default defineBackground(() => {
 
   // --------------------------------------------------------- shared tail
 
+  // One definition of wall handling for both IO layers: handleWallsPage() is
+  // passed by reference to scripting, and toString() to turbo's evaluate.
+  // Returns markers for walls that need a human; acted steps land in actionsRun.
+  async function runWalls(
+    exec: () => Promise<unknown>,
+    actionsRun: NonNullable<FetchResult['actions_run']>,
+  ): Promise<string[]> {
+    let result: WallsResult;
+    try {
+      result = (await exec()) as WallsResult;
+    } catch {
+      return [];
+    }
+    if (!result || typeof result !== 'object') return [];
+    let acted = false;
+    if (result.cookie) {
+      actionsRun.push({ type: 'wall:cookie', ok: true });
+      acted = true;
+    }
+    if (result.terms === true) {
+      actionsRun.push({ type: 'wall:terms', ok: true });
+      acted = true;
+    }
+    if (result.age === 'affirmed') {
+      actionsRun.push({ type: 'wall:age', ok: true });
+      acted = true;
+    }
+    if (result.login === 'dismissed') {
+      actionsRun.push({ type: 'wall:login', ok: true });
+      acted = true;
+    }
+    // A dismissed overlay can remove itself asynchronously; give the DOM a beat.
+    if (acted) await sleep(200);
+    const markers: string[] = [];
+    if (result.login === 'needs-credentials') markers.push(WALL_LOGIN_MARKER);
+    if (result.age === 'needs-data') markers.push(WALL_AGE_MARKER);
+    return markers;
+  }
+
   // Everything both layers do after the actions have run: settle, collect,
   // read, marker detection, tree and motion. One implementation so the two
   // layers cannot drift apart on the part the server actually consumes.
   async function readViaInject(
     tabId: number,
-    req: FetchRequest,
+    req: WallsFetchRequest,
     isCancelled: () => boolean,
     origin: string,
     actionsRun: FetchResult['actions_run'],
@@ -699,6 +754,15 @@ export default defineBackground(() => {
     }
     await assertSameOrigin(tabId, origin);
 
+    let wallMarkers: string[] = [];
+    if (req.auto_walls) {
+      wallMarkers = await runWalls(
+        () => inject(tabId, handleWallsPage as (...a: any[]) => any),
+        actionsRun!,
+      );
+      if (wallMarkers.length) await assertSameOrigin(tabId, origin);
+    }
+
     const page = (await inject(tabId, readPage as (...a: any[]) => any, [LIMIT_HTML, LIMIT_TEXT])) as {
       url: string;
       title: string;
@@ -715,6 +779,7 @@ export default defineBackground(() => {
     if (page.status) out.http_status = page.status;
 
     const markers = detectMarkers(page, BUILTIN_MARKERS);
+    markers.push(...wallMarkers);
     if (markers.length) {
       out.status = 'awaiting-human';
       out.markers = markers;
@@ -755,7 +820,7 @@ export default defineBackground(() => {
   // ---------------------------------------------------------- scripting layer
 
   async function runScripting(
-    req: FetchRequest,
+    req: WallsFetchRequest,
     tabId: number,
     isCancelled: () => boolean,
     origin: string,
@@ -908,7 +973,7 @@ export default defineBackground(() => {
   // --------------------------------------------------------------- turbo layer
 
   async function runTurbo(
-    req: FetchRequest,
+    req: WallsFetchRequest,
     tabId: number,
     isCancelled: () => boolean,
     origin: string,
@@ -965,6 +1030,15 @@ export default defineBackground(() => {
       }
       await assertSameOrigin(tabId, origin);
 
+      let wallMarkers: string[] = [];
+      if (req.auto_walls) {
+        wallMarkers = await runWalls(
+          () => evaluate(`(${handleWallsPage.toString()})()`),
+          actionsRun,
+        );
+        if (wallMarkers.length) await assertSameOrigin(tabId, origin);
+      }
+
       // Same fields, same caps as the scripting layer: readPage() is the single
       // source of that contract, serialised the same way.
       const page = (await evaluate(
@@ -992,6 +1066,7 @@ export default defineBackground(() => {
       if (page.status) out.http_status = page.status;
 
       const markers = detectMarkers(page, BUILTIN_MARKERS);
+      markers.push(...wallMarkers);
       if (markers.length) {
         out.status = 'awaiting-human';
         out.markers = markers;

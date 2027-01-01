@@ -147,6 +147,7 @@ type FetchRequest struct {
 	Screenshot   bool     `json:"screenshot,omitempty"`
 	FullPage     bool     `json:"full_page,omitempty"`
 	IO           string   `json:"io,omitempty"` // scripting (default) | turbo
+	AutoWalls    bool     `json:"auto_walls,omitempty"`
 
 	// Named built-ins (D33). A closed vocabulary: nothing here is caller JS, so
 	// a signed-in tab never executes code an agent supplied.
@@ -265,6 +266,7 @@ type Message struct {
 	IO           string   `json:"io,omitempty"`
 	Recipe       string   `json:"recipe,omitempty"`
 	Lane         string   `json:"lane,omitempty"`
+	AutoWalls    bool     `json:"auto_walls,omitempty"`
 
 	// fetch.result
 	Status        string         `json:"status,omitempty"`

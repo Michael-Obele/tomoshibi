@@ -70,6 +70,9 @@ type ChromedpScraper struct {
 	scrapeCount         int
 	recycleAfter        int
 	screenshotMaxHeight int
+	remoteURL           string
+	engineName          string
+	ConsentMode         string
 	newAllocator        func() (context.Context, context.CancelFunc)
 }
 
@@ -88,17 +91,59 @@ func NewChromedpScraperWithLimit(recycleAfter int) *ChromedpScraper {
 // explicit full-page screenshot height cap in CSS pixels. Values <= 0 use the
 // default cap; values above the supported maximum are clamped.
 func NewChromedpScraperWithConfig(recycleAfter, screenshotMaxHeight int) *ChromedpScraper {
+	return NewChromedpScraperWithEngine(recycleAfter, screenshotMaxHeight, "", "chromedp")
+}
+
+// NewChromedpScraperWithEngine connects to a remote Chrome when remoteURL is
+// set, and labels results with engineName. An empty engineName uses "chromedp".
+func NewChromedpScraperWithEngine(recycleAfter, screenshotMaxHeight int, remoteURL, engineName string) *ChromedpScraper {
 	if recycleAfter <= 0 {
 		recycleAfter = defaultRecycleAfter
+	}
+	if engineName == "" {
+		engineName = "chromedp"
+	}
+	alloc := buildAllocator
+	if remoteURL != "" {
+		alloc = buildRemoteAllocator(remoteURL)
 	}
 	s := &ChromedpScraper{
 		recycleAfter:        recycleAfter,
 		screenshotMaxHeight: clampScreenshotMaxHeight(screenshotMaxHeight),
-		newAllocator:        buildAllocator,
+		remoteURL:           remoteURL,
+		engineName:          engineName,
+		newAllocator:        alloc,
 	}
 	s.allocCtx, s.cancel = s.newAllocator()
-	go warmUp(s.allocCtx)
+	if remoteURL == "" {
+		go warmUp(s.allocCtx)
+	}
 	return s
+}
+
+// buildRemoteAllocator attaches to an already-running browser we do not own.
+func buildRemoteAllocator(remoteURL string) func() (context.Context, context.CancelFunc) {
+	return func() (context.Context, context.CancelFunc) {
+		return chromedp.NewRemoteAllocator(context.Background(), remoteURL)
+	}
+}
+
+// engineLabel returns the metadata engine name, defaulting for struct literals.
+func (s *ChromedpScraper) engineLabel() string {
+	if s.engineName != "" {
+		return s.engineName
+	}
+	return "chromedp"
+}
+
+// randomUserAgentOverride returns a UA override for engines without their own
+// coherent identity; Obscura --stealth already presents Chrome TLS + UA, so a
+// random UA would contradict it.
+func (s *ChromedpScraper) randomUserAgentOverride() chromedp.Action {
+	if s.engineLabel() == "obscura" {
+		return nil
+	}
+	return emulation.SetUserAgentOverride(gofakeit.UserAgent())
 }
 
 // clampScreenshotMaxHeight keeps a configured cap inside the supported range.
@@ -191,7 +236,8 @@ func (s *ChromedpScraper) beginScrape() context.Context {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.scrapeCount++
-	if shouldRecycle(s.scrapeCount, s.recycleAfter) {
+	// A remote browser belongs to someone else: never recycle its allocator.
+	if s.remoteURL == "" && shouldRecycle(s.scrapeCount, s.recycleAfter) {
 		s.recycleLocked()
 	}
 	return s.allocCtx
@@ -209,7 +255,7 @@ func (s *ChromedpScraper) recycleLocked() {
 }
 
 // FetchHTML fetches the HTML for the given URL in a lightweight tab, with
-// per-request User-Agent rotation and stealth allocator flags. It validates
+// per-request User-Agent rotation (except Obscura) and stealth allocator flags. It validates
 // the URL via safeurl.Check, respects context cancellation and deadline
 // (30s default or caller's deadline), and uses chromedp.Navigate +
 // WaitVisible("body") + OuterHTML("html") to retrieve the rendered HTML.
@@ -248,14 +294,17 @@ func (s *ChromedpScraper) FetchHTML(ctx context.Context, url string) (string, er
 		}
 	}()
 
-	ua := gofakeit.UserAgent()
 	var html string
-	err := chromedp.Run(tabCtx,
-		emulation.SetUserAgentOverride(ua),
+	var actions []chromedp.Action
+	if ua := s.randomUserAgentOverride(); ua != nil {
+		actions = append(actions, ua)
+	}
+	actions = append(actions,
 		chromedp.Navigate(url),
 		chromedp.WaitVisible("body", chromedp.ByQuery),
 		chromedp.OuterHTML("html", &html, chromedp.ByQuery),
 	)
+	err := chromedp.Run(tabCtx, actions...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -821,8 +870,9 @@ func (s *ChromedpScraper) Scrape(ctx context.Context, url string, opts domain.Sc
 	// Track the main document's HTTP status: a target-side error must surface
 	// in dynamic mode the same way it does in static mode.
 	docStatus := trackDocumentStatus(taskCtx)
-	navigation := []chromedp.Action{
-		emulation.SetUserAgentOverride(gofakeit.UserAgent()),
+	navigation := []chromedp.Action{}
+	if ua := s.randomUserAgentOverride(); ua != nil {
+		navigation = append(navigation, ua)
 	}
 	// Screenshot requests render at the capture viewport from the start, so
 	// responsive breakpoints and lazy-loading decisions match the final image.
@@ -852,6 +902,20 @@ func (s *ChromedpScraper) Scrape(ctx context.Context, url string, opts domain.Sc
 
 	if statusErr := documentStatusError(docStatus.get()); statusErr != nil {
 		return nil, statusErr
+	}
+
+	// Dismiss cookie banners before user actions so action selectors see the
+	// page rather than an overlay. Empty mode defaults to accept; off skips it.
+	consentMode := s.ConsentMode
+	if consentMode == "" {
+		consentMode = "accept"
+	}
+	consentResult := "none"
+	if consentMode != "off" {
+		if err := chromedp.Run(taskCtx, chromedp.Evaluate(consentScript(consentMode), &consentResult)); err != nil {
+			logger.Log.Warn("Consent handling failed, continuing", "url", url, "mode", consentMode, "error", err)
+			consentResult = "none"
+		}
 	}
 
 	// Page actions run in order; a failing action is logged and recorded but
@@ -936,7 +1000,10 @@ func (s *ChromedpScraper) Scrape(ctx context.Context, url string, opts domain.Sc
 
 	metadata := map[string]string{
 		"scraped_at": time.Now().Format(time.RFC3339),
-		"engine":     "chromedp",
+		"engine":     s.engineLabel(),
+	}
+	if consentResult == "accepted" || consentResult == "rejected" {
+		metadata["consent"] = consentResult
 	}
 	applyReadabilityMetadata(metadata, rc)
 

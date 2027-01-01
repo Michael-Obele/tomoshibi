@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +60,13 @@ type Options struct {
 	// EnableChromedp attempts the Chrome allocator; a missing Chrome only
 	// disables dynamic rendering (the scraper's own warmup degrade).
 	EnableChromedp bool
+	// DynamicEngine selects the remote CDP engine ("chromium", "obscura");
+	// "" mirrors config's "chromium" default.
+	DynamicEngine string
+	// DynamicCDPURL overrides the remote engine's CDP websocket URL.
+	DynamicCDPURL string
+	// ConsentMode selects the cookie-consent hook; "" mirrors "accept".
+	ConsentMode string
 	// EnableBridge plus a non-empty BridgeStateDir enables the browser bridge.
 	EnableBridge       bool
 	BridgeStateDir     string
@@ -124,6 +134,8 @@ type App struct {
 
 	redisClient     *redis.Client
 	chromedpScraper *scraper.ChromedpScraper
+	remoteScraper   *scraper.ChromedpScraper
+	engineChild     *exec.Cmd
 	telemetryStore  *telemetry.Store
 	crawlHandler    *handlers.CrawlHandler
 	workerServer    *asynq.Server
@@ -208,6 +220,14 @@ func buildConfig(opts Options) (*config.Config, time.Duration, time.Duration) {
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 20 * time.Second
 	}
+	dynamicEngine := opts.DynamicEngine
+	if dynamicEngine == "" {
+		dynamicEngine = "chromium"
+	}
+	consentMode := opts.ConsentMode
+	if consentMode == "" {
+		consentMode = "accept"
+	}
 	cfg := &config.Config{
 		Server: config.ServerConfig{Port: port, Mode: mode},
 		App: config.AppConfig{
@@ -216,6 +236,9 @@ func buildConfig(opts Options) (*config.Config, time.Duration, time.Duration) {
 			ScreenshotMaxHeight: opts.ScreenshotMaxHeight,
 			APIKeys:             append([]string(nil), opts.APIKeys...),
 			RateLimitRPM:        opts.RateLimitRPM,
+			DynamicEngine:       dynamicEngine,
+			DynamicCDPURL:       opts.DynamicCDPURL,
+			ConsentMode:         consentMode,
 		},
 		Redis: config.RedisConfig{URL: opts.RedisURL},
 		Brave: config.BraveConfig{APIKey: opts.BraveAPIKey},
@@ -245,6 +268,87 @@ func buildConfig(opts Options) (*config.Config, time.Duration, time.Duration) {
 		},
 	}
 	return cfg, handoff, shutdownTimeout
+}
+
+// envFlag reads a boolean env var at call time; empty falls back to def.
+func envFlag(name string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def
+	}
+	switch strings.ToLower(v) {
+	case "false", "0", "no", "off":
+		return false
+	case "true", "1", "yes", "on":
+		return true
+	default:
+		return def
+	}
+}
+
+// spawnDynamicEngine starts a local CDP engine child and waits for its version
+// endpoint before returning. A failure kills the child so it cannot leak.
+func spawnDynamicEngine(ctx context.Context, bin, engineName string) (*exec.Cmd, error) {
+	args := []string{"serve", "--host", "127.0.0.1", "--port", "9222"}
+	if engineName == "obscura" {
+		args = append(args, "--stealth")
+	}
+	cmd := exec.Command(bin, args...)
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start %s: %w", bin, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		req, err := http.NewRequestWithContext(waitCtx, http.MethodGet, "http://127.0.0.1:9222/json/version", nil)
+		if err != nil {
+			stopEngineChild(cmd)
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return cmd, nil
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			stopEngineChild(cmd)
+			return nil, fmt.Errorf("wait for %s CDP: %w", engineName, waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func stopEngineChild(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		logger.Log.Warn("Dynamic engine child kill failed", "error", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		logger.Log.Warn("Dynamic engine child wait failed", "error", err)
+	}
+}
+
+func resolveBridgeExtensionDir() string {
+	var candidates []string
+	if v := os.Getenv("BRIDGE_EXTENSION_DIR"); v != "" {
+		candidates = append(candidates, v)
+	}
+	candidates = append(candidates, "/app/bridge-extension",
+		"../bridge/.output/chrome-mv3", "../../bridge/.output/chrome-mv3")
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	return os.Getenv("BRIDGE_EXTENSION_DIR")
 }
 
 // rootHandler puts /bridge in front of gin instead of inside it, so a
@@ -294,10 +398,62 @@ func New(opts Options) (*App, error) {
 	collyScraper := scraper.NewCollyScraper()
 	var chromedpScraper *scraper.ChromedpScraper
 	var dynScraper domain.Scraper
-	if opts.EnableChromedp {
+	selected := cfg.App.DynamicEngine
+	synthetic := selected == "obscura"
+	noChromium := envFlag("DYNAMIC_NO_CHROMIUM", false)
+	useRemote := cfg.App.DynamicCDPURL != "" || synthetic
+	engineName := selected
+	if engineName == "" || engineName == "chromium" {
+		engineName = "obscura"
+	}
+
+	if opts.EnableChromedp && !noChromium {
 		chromedpScraper = scraper.NewChromedpScraperWithConfig(cfg.App.ChromeRecycleAfter, cfg.App.ScreenshotMaxHeight)
+		chromedpScraper.ConsentMode = cfg.App.ConsentMode
 		a.chromedpScraper = chromedpScraper
 		dynScraper = chromedpScraper
+	}
+
+	if useRemote {
+		remoteURL := cfg.App.DynamicCDPURL
+		if remoteURL == "" && synthetic {
+			if bin := os.Getenv("DYNAMIC_BIN"); bin != "" {
+				if st, err := os.Stat(bin); err == nil && !st.IsDir() {
+					cmd, err := spawnDynamicEngine(context.Background(), bin, engineName)
+					if err != nil {
+						logger.Log.Error("Dynamic engine child failed to become ready", "bin", bin,
+							"engine", engineName, "error", err)
+					} else {
+						a.engineChild = cmd
+						remoteURL = "ws://127.0.0.1:9222/devtools/browser"
+						logger.Log.Info("Dynamic engine child ready", "bin", bin, "engine", engineName)
+					}
+				} else {
+					logger.Log.Error("Dynamic engine binary missing", "bin", bin, "engine", engineName,
+						"error", err)
+				}
+			}
+		}
+		if remoteURL == "" {
+			remoteURL = "ws://127.0.0.1:9222/devtools/browser"
+			if noChromium && synthetic {
+				logger.Log.Error("dynamic rendering unavailable: no DYNAMIC_CDP_URL, DYNAMIC_BIN unset or unreadable")
+			}
+		}
+		remote := scraper.NewChromedpScraperWithEngine(cfg.App.ChromeRecycleAfter, cfg.App.ScreenshotMaxHeight, remoteURL, engineName)
+		remote.ConsentMode = cfg.App.ConsentMode
+		a.remoteScraper = remote
+		if chromedpScraper != nil {
+			dynScraper = scraper.NewFallbackScraper(remote, chromedpScraper)
+			logger.Log.Info("Dynamic engine fallback enabled", "engine", engineName, "cdp", remoteURL,
+				"consent", cfg.App.ConsentMode)
+		} else {
+			dynScraper = remote
+			logger.Log.Info("Dynamic engine enabled without Chromium fallback", "engine", engineName,
+				"cdp", remoteURL, "consent", cfg.App.ConsentMode)
+		}
+	} else if opts.EnableChromedp && noChromium {
+		logger.Log.Error("dynamic rendering unavailable: DYNAMIC_NO_CHROMIUM without synthetic engine or CDP URL")
 	}
 
 	var scraperOpts []scraper.Option
@@ -314,6 +470,25 @@ func New(opts Options) (*App, error) {
 			logger.Log.Warn("Bridge disabled: state init failed", "error", err)
 		} else {
 			bridgeArgs := []bridge.Option{bridge.WithTrustedPeers(opts.BridgeTrustedPeers...)}
+			if envFlag("BRIDGE_AUTO_LAUNCH", true) {
+				bin := os.Getenv("BRIDGE_BROWSER_BIN")
+				if bin == "" {
+					bin = os.Getenv("CHROME_BIN")
+				}
+				launcher := &bridge.BrowserLauncher{
+					Bin:        bin,
+					ProfileDir: filepath.Join(opts.BridgeStateDir, "browser-profile"),
+					ExtDir:     resolveBridgeExtensionDir(),
+				}
+				if launcher.Enabled() {
+					logger.Log.Info("Bridge browser auto-launch enabled", "bin", launcher.Bin,
+						"extension", launcher.ExtDir)
+				} else {
+					logger.Log.Warn("Bridge browser auto-launch disabled: browser binary or extension missing",
+						"bin", launcher.Bin, "extension", launcher.ExtDir)
+				}
+				bridgeArgs = append(bridgeArgs, bridge.WithBrowserLauncher(launcher))
+			}
 			a.bridgeServer = bridge.NewServer(st, logger.Log, bridgeArgs...)
 			a.bridgeState = st
 			a.bridgeDir = opts.BridgeStateDir
@@ -663,9 +838,14 @@ func (a *App) teardown(ctx context.Context) error {
 			logger.Log.Warn("Telemetry store close failed", "error", err)
 		}
 	}
+	if a.remoteScraper != nil {
+		a.remoteScraper.Close()
+	}
 	if a.chromedpScraper != nil {
 		a.chromedpScraper.Close()
 	}
+	stopEngineChild(a.engineChild)
+	a.engineChild = nil
 	if a.redisClient != nil {
 		if err := a.redisClient.Close(); err != nil {
 			logger.Log.Warn("Redis close failed", "error", err)
@@ -709,9 +889,14 @@ func (a *App) closeResources() {
 			logger.Log.Warn("Telemetry store close failed", "error", err)
 		}
 	}
+	if a.remoteScraper != nil {
+		a.remoteScraper.Close()
+	}
 	if a.chromedpScraper != nil {
 		a.chromedpScraper.Close()
 	}
+	stopEngineChild(a.engineChild)
+	a.engineChild = nil
 	if a.redisClient != nil {
 		if err := a.redisClient.Close(); err != nil {
 			logger.Log.Warn("Redis close failed", "error", err)

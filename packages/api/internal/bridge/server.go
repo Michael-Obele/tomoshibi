@@ -24,9 +24,10 @@ import (
 // (the newest connection wins; a browser restart must not leave a zombie in
 // charge), routes fetch requests to it, and audits every access.
 type Server struct {
-	state *State
-	log   *slog.Logger
-	peers *PeerPolicy
+	state    *State
+	log      *slog.Logger
+	peers    *PeerPolicy
+	launcher *BrowserLauncher
 
 	mu      sync.Mutex
 	conn    *client
@@ -60,6 +61,12 @@ type Option func(*Server)
 // source address to the bridge gateway. Entries are IPs, CIDRs or hostnames.
 func WithTrustedPeers(entries ...string) Option {
 	return func(s *Server) { s.peers = NewPeerPolicy(entries, s.log) }
+}
+
+// WithBrowserLauncher enables auto-launching a local browser when no extension
+// is connected.
+func WithBrowserLauncher(l *BrowserLauncher) Option {
+	return func(s *Server) { s.launcher = l }
 }
 
 // AllowsOrigin reports whether the bridge may drive an origin without a recipe.
@@ -213,6 +220,7 @@ func (s *Server) ServeWS(w http.ResponseWriter, r *http.Request) {
 // connected extension and waits for the browser's answer.
 func (s *Server) Fetch(ctx context.Context, req FetchRequest) (FetchResult, error) {
 	start := time.Now()
+	s.ensurePeer(ctx)
 
 	s.mu.Lock()
 	c := s.conn
@@ -293,6 +301,33 @@ func (s *Server) Fetch(ctx context.Context, req FetchRequest) (FetchResult, erro
 		// socket dropped): say so now instead of waiting out the timeout.
 		s.auditFetch(req, FetchResult{IO: req.IO}, "disconnected")
 		return FetchResult{}, ErrDisconnected
+	}
+}
+
+// ensurePeer launches the local browser when none is paired, then waits briefly
+// for it to connect before Fetch takes its normal offline path.
+func (s *Server) ensurePeer(ctx context.Context) {
+	if s.ExtensionConnected() || s.launcher == nil || !s.launcher.Enabled() {
+		return
+	}
+	if err := s.launcher.Ensure(ctx); err != nil {
+		s.log.Warn("bridge: browser auto-launch failed", "error", err)
+	}
+	deadline := time.NewTimer(20 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if s.ExtensionConnected() {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-ticker.C:
+		}
 	}
 }
 

@@ -297,6 +297,13 @@ Copy `.env.example` to `.env` (loaded via Viper + godotenv, `AutomaticEnv`). Eve
 | `DISABLE_WORKER`                          | `false`                 | `true` = HTTP server only                                                                                        |
 | `SSRF_ALLOW_PRIVATE`                      | `false`                 | `true` only for scraping internal hosts                                                                          |
 | `BRIDGE_STATE_DIR`                        | `~/.config/tomoshi`     | bridge pairing state + installed recipes; shared by the API and the `tomoshibi` CLI |
+| `DYNAMIC_ENGINE`                          | `chromium`              | dynamic browser backend (`chromium`, `obscura` stealth on Fly, or `bridge`)          |
+| `DYNAMIC_CDP_URL`                         | —                       | attach to an existing CDP endpoint (e.g. `ws://127.0.0.1:9222/devtools/browser` from a loopback `obscura serve --stealth`; compose `--profile obscura` publishes `127.0.0.1:7447` with Bearer token auth); empty = launch Chrome |
+| `DYNAMIC_BIN`                             | —                       | stealth engine binary (`/usr/local/bin/obscura` in Docker); spawn-child on Fly when `DYNAMIC_ENGINE=obscura` and CDP URL empty |
+| `CONSENT_MODE`                            | `accept`                | cookie-banner handling in dynamic scrapes                                            |
+| `BRIDGE_AUTO_LAUNCH`                      | `true`                  | bridge engine launches its own browser                                               |
+| `BRIDGE_BROWSER_BIN`                      | —                       | empty = fall back to `CHROME_BIN`                                                     |
+| `BRIDGE_EXTENSION_DIR`                    | —                       | empty = auto-detect the browser extension                                            |
 
 Tuning knobs (`CHROME_RECYCLE_AFTER`, `CRAWL_CONCURRENCY`, `SHUTDOWN_TIMEOUT`, …) are documented inline in [`.env.example`](.env.example) — that file is the source of truth.
 

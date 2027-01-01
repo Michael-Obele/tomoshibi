@@ -247,6 +247,7 @@ func (t *BridgeTransport) Scrape(ctx context.Context, rawURL string, rec *recipe
 		PageTree:      opts.PageTree,
 		PageTreeOpts:  opts.PageTreeOpts,
 		Motion:        opts.Motion,
+		AutoWalls:     true,
 	}
 	if rec != nil {
 		req.Recipe = rec.ID
@@ -583,6 +584,7 @@ func (t *BridgeTransport) FetchRaw(ctx context.Context, rawURL string, opts doma
 		Settle:    settle,
 		PageTree:  opts.PageTree,
 		Lane:      recipe.LaneBorrow,
+		AutoWalls: true,
 	})
 	if err != nil {
 		return "", err
