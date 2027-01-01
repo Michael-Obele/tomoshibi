@@ -291,9 +291,15 @@ func envFlag(name string, def bool) bool {
 func spawnDynamicEngine(ctx context.Context, bin, engineName string) (*exec.Cmd, error) {
 	args := []string{"serve", "--host", "127.0.0.1", "--port", "9222"}
 	if engineName == "obscura" {
-		args = append(args, "--stealth")
+		// Explicit /tmp storage: Fly may lack a usable HOME for the default dir.
+		storageDir := filepath.Join(os.TempDir(), "tomoshi-obscura")
+		_ = os.MkdirAll(storageDir, 0o755)
+		args = append(args, "--stealth", "--storage-dir", storageDir)
 	}
 	cmd := exec.Command(bin, args...)
+	// Child output goes to our stdout/stderr so Fly logs show why it died.
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", bin, err)
 	}
